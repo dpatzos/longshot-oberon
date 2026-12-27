@@ -6275,7 +6275,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
     const uint64_t salign = storage_binding_align();   // (the translator's: vk_internal.h)
     const bool lean = build_lean();   // (TURBO8, BD1)
     UniformLean ul;
+    const Stage* const stages_end = p.stages.data() + p.stages.size();
     for (const Stage& st : p.stages) {
+        if (&st + 1 < stages_end) {   // (Round 5: ul.stage's first reads of the next stage, while this one's descriptors are built)
+            const char* const nxt = reinterpret_cast<const char*>(&st + 1);
+            __builtin_prefetch(nxt);
+            if constexpr (sizeof(Stage) > 0x1c0) __builtin_prefetch(nxt + 0x1c0);
+            if constexpr (sizeof(Stage) > 0x280) __builtin_prefetch(nxt + 0x280);
+        }
         const Shader::Info& info = st.info;
         const int ns = st.nvn_stage;
         if (lean) ul.stage(st);
