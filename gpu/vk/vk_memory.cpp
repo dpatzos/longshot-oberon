@@ -6284,6 +6284,29 @@ void memory_co_window() {
 }
 BufferRef memory_co_bind_slow(uint64_t gpu, uint64_t size, uint64_t align, bool geometry) {
     if (!gpu || !size) return {};
+    // (CB1: a pass's blocks are bound by each of its draws: the last copies made, by the same things snap() looks its own up with)
+    // Round 4: check the 256-slot cache BEFORE host->gpu_guest() and co_pages->hit() when not learning pages, since any stored
+    // entry already passed guest validity, learned/g_co_all, co_ring, size<=2MB, and memory_overlap_room_ok() in this dedup_gen.
+    struct Last {
+        uint64_t gpu = 0, size = 0, view = 0;
+        uint32_t gen = 0, wgen = 0;
+        BufferRef ref{};
+    };
+    static Last lasts[256];
+    const uint64_t req_align = std::max<uint64_t>(align, 16);
+    const size_t lslot = (size_t)(((gpu >> 6) * 0x9e3779b97f4a7c15ull ^ (size * 0x517cc1b727220a95ull)) >> 56);
+    if (co_ring && !co_pages->noting() && size <= (2u << 20)) {
+        OverlapSnapRing& ring = overlap_snap_ring();
+        const uint64_t view = cap_view_gen.load(std::memory_order_relaxed);
+        const uint32_t wgen = mem_overlap_gpu_wgen.load(std::memory_order_relaxed);
+        const Last& l = lasts[lslot];
+        if (l.gpu == gpu && l.size == size && l.gen == ring.dedup_gen && l.view == view && l.wgen == wgen && l.ref.buffer &&
+            l.ref.offset % req_align == 0) {
+            if (geometry && !g_co_geom.load(std::memory_order_relaxed)) g_co_geom.store(true, std::memory_order_relaxed);
+            co_st.snaps++;
+            return l.ref;
+        }
+    }
     const uint64_t guest = gpu < (1ull << 40) ? gpu : host->gpu_guest(gpu);
     if (!guest) return {};
     if (co_pages->noting()) co_pages->note(guest, size);
@@ -6295,19 +6318,12 @@ BufferRef memory_co_bind_slow(uint64_t gpu, uint64_t size, uint64_t align, bool 
         return {};
     }
     if (geometry) g_co_geom.store(true, std::memory_order_relaxed);
-    // (CB1: a pass's blocks are bound by each of its draws: the last copies made, by the same things snap() looks its own up with)
-    struct Last {
-        uint64_t gpu = 0, size = 0, view = 0;
-        uint32_t gen = 0, wgen = 0;
-        BufferRef ref{};
-    };
-    static Last lasts[16];
     OverlapSnapRing& ring = overlap_snap_ring();
     const uint64_t view = cap_view_gen.load(std::memory_order_relaxed);
     const uint32_t wgen = mem_overlap_gpu_wgen.load(std::memory_order_relaxed);
-    Last& l = lasts[(gpu >> 8 ^ size >> 4) & 15];
+    Last& l = lasts[lslot];
     if (l.gpu == gpu && l.size == size && l.gen == ring.dedup_gen && l.view == view && l.wgen == wgen && l.ref.buffer &&
-        l.ref.offset % std::max<uint64_t>(align, 16) == 0) {
+        l.ref.offset % req_align == 0) {
         co_st.snaps++;
         return l.ref;
     }

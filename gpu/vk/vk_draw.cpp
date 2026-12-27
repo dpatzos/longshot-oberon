@@ -6304,10 +6304,10 @@ void build_descriptors(const NvnState& s, const Program& p) {
             FINE_N(FC_SSBO_DESCS, d.count);
             VkWriteDescriptorSet& w = write(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, d.count);
             const size_t first = out.bufs.size();
-            if (lean && d.count == 1 && !d.is_written && !(info.native_global_bounds && d.cbuf_index != 0) &&
-                !(d.cbuf_index == 0 && d.cbuf_offset == 0xff0) && !memory_overlap_active()) {
-                // (2026-12-22, TURBO8 / BD1) a plain one, read alone: what the whole way below does for it with no switch of its own set. One that cannot be
-                // bound goes that way after all, which says so
+            static const bool ssbo_lean_env_ok = !env_on("RX_VK_SSBO_STRETCH") && !getenv("RX_VK_SSBO_WIDE") && !getenv("RX_VK_DRAW_STATS") && !env_on("RX_VK_LOG_WRITEBACK");
+            if (lean && ssbo_lean_env_ok && !stats_frame_now() && d.count == 1 && !d.is_written && !(info.native_global_bounds && d.cbuf_index != 0) &&
+                !(d.cbuf_index == 0 && d.cbuf_offset == 0xff0)) {
+                // (2026-12-22, TURBO8 / BD1; Round 2: also enabled under memory_overlap_active() so PS5 TURBO10 hits this fast path)
                 const uint32_t off = d.cbuf_offset;
                 ubo_hot_note(ns, d.cbuf_index, off);
                 const uint64_t addr = bank_word(s, st, d.cbuf_index, off) | (uint64_t)bank_word(s, st, d.cbuf_index, off + 4) << 32;
@@ -6316,7 +6316,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 const uint64_t n = std::max<uint64_t>(((size + (addr - base)) + 3) & ~3ull, 16);
                 BufferRef b{};
                 if (addr) {
-                    b = memory_co_bind(base, n, salign, false);
+                    if (n <= (2u << 20) && memory_overlap_active() && memory_overlap_room_ok())
+                        b = memory_overlap_snap_bind(base, n, salign, false);
+                    if (!b) b = memory_co_bind(base, n, salign, false);
                     if (!b) b = fast_ro_bind(base, n);
                 }
                 if (const bool plain = b || !addr; plain) {
@@ -12798,6 +12800,28 @@ inline bool pm_check_compiled_answers(const NvnState& s, const Program& pr, cons
     return true;
 }
 
+inline bool pm_gen_match_fast(const NvnState& s, const uint64_t* pm_ug, const ProgMemoEntry& ent) {
+    if ((ent.flags & 16u) || (ent.buf_mask && !pm_ug)) {
+        return s.bind_gen == ent.tex_g0 &&
+               (ub_generation() ^ (memory_capture_view() * 0x9e3779b97f4a7c15ull)) == ent.tex_g1;
+    }
+    uint64_t h0 = 0x517cc1b727220a95ull, h1 = 0x9e3779b97f4a7c15ull;
+    for (uint32_t m = ent.tex_mask; m; m &= m - 1u) {
+        const int k = __builtin_ctz(m);
+        h0 = (h0 ^ s.tex_gen[k]) * 1099511628211ull;
+    }
+    if (ent.buf_mask) {
+        h1 = (h1 ^ ub_generation()) * 1099511628211ull;
+        h1 = (h1 ^ memory_capture_view()) * 1099511628211ull;
+        for (uint32_t m = ent.buf_mask; m; m &= m - 1u) {
+            const int k = __builtin_ctz(m);
+            h0 = (h0 ^ s.tex_gen[k] ^ s.ssbo_gen[k]) * 1099511628211ull;
+            h1 = (h1 ^ pm_ug[k]) * 1099511628211ull;
+        }
+    }
+    return h0 == ent.tex_g0 && h1 == ent.tex_g1;
+}
+
 [[gnu::noinline, gnu::cold]] const Program* pm_validate_slow_cold(const NvnState& s, const uint64_t* pm_ug, uint64_t rnow,
                                                                   ProgMemoEntry& ent) {
     if (rnow == ent.reg && !(ent.flags & 8u)) {
@@ -12963,6 +12987,8 @@ inline void pm_store_entry(ProgMemoTable& pm_tbl, const NvnState& s, const uint6
                 hit_p = ent.p;
             else if (rnow == ent.reg && (ent.flags & 8u) &&
                      ent.tex_g0 == s.tex_gen[ent.tex_st0] && ent.tex_g1 == s.tex_gen[ent.tex_st1]) [[likely]]
+                hit_p = ent.p;
+            else if (rnow == ent.reg && !(ent.flags & 8u) && pm_gen_match_fast(s, pm_ug, ent)) [[likely]]
                 hit_p = ent.p;
             else
                 hit_p = pm_validate_slow_cold(s, pm_ug, rnow, ent);
