@@ -2513,7 +2513,7 @@ T payload(const uint8_t* a, uint32_t bytes) {
     return v;
 }
 
-int64_t st_barriers, st_ub_updates, st_ub_overlays, st_submits;
+int64_t st_barriers, st_ub_updates, st_ub_overlays, st_submits, st_dispatches_render_off;
 std::map<int32_t, int64_t> st_barrier_flags;   // (the game's nvnCommandBufferBarrier bits: how many of each combination, the frame log)
 std::mutex st_barrier_flags_mu;   // (a parallel replay's threads count their barriers too)
 // (TURBO1 Phase 0b, upstream #4274) Lock-free per-thread batching for NOP_BARRIER stats (eliminates 150+ mutex locks/frame).
@@ -3205,7 +3205,8 @@ bool fallback_batch_goes_on(uint32_t op, const uint8_t* a, uint32_t avail, const
         return !in_order;
     }
     case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: return !s.render_enabled || s.raster_discard;
-    case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT: return !s.render_enabled;
+    // (upstream #4733: compute dispatches run even when render enable is off, so they end a pending fallback batch)
+    case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT: return false;
     case NOP_BEGIN: case NOP_JUMP: case NOP_CALL: case NOP_VIEWPORTS: case NOP_SCISSOR: case NOP_DEPTH_RANGE: case NOP_BIND_PROGRAM:
     case NOP_BIND_STATE: case NOP_BIND_VATTR: case NOP_BIND_VSTREAM: case NOP_BIND_VBUF: case NOP_BIND_BUFS: case NOP_BIND_UBO:
     case NOP_BIND_SSBO: case NOP_BIND_TEX: case NOP_BIND_SAMP: case NOP_BIND_IMG: case NOP_STENCIL: case NOP_POLY_OFFSET:
@@ -3626,7 +3627,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             if (la_fetch) la_cursor.step(*g_la, p + h.size, la_prog);
             if (la_prog && s.render_enabled) g_la_learn = g_la->begin(la_prog, s.prog.serial);
         }
-        if (tail && (h.op == NOP_DRAW || h.op == NOP_DRAW_IDX || h.op == NOP_DISPATCH) && s.render_enabled && co_tail_due(s.prog.serial) &&
+        if (tail && (((h.op == NOP_DRAW || h.op == NOP_DRAW_IDX) && s.render_enabled) || h.op == NOP_DISPATCH) && co_tail_due(s.prog.serial) &&
             !fallback_batch_pending())   // (TURBO7, D3)
             split_part(cmd), co_tail.split = true, co_tail.st_splits++;
         if (!dry && !worker && held_ds.on) {   // (2026-11-21, the held depth clear: decided by the next draw, or left out)
@@ -4255,12 +4256,18 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
         }
         case NOP_DISPATCH: {
             const auto d = payload<nvn_p_dispatch>(a, avail);
-            if (s.render_enabled && !dry) dispatch(cmd, s, (uint32_t)d.x, (uint32_t)d.y, (uint32_t)d.z, 0);
+            if (!dry) {
+                if (!s.render_enabled) st_dispatches_render_off++;   // (upstream #4733)
+                dispatch(cmd, s, (uint32_t)d.x, (uint32_t)d.y, (uint32_t)d.z, 0);
+            }
             break;
         }
         case NOP_DISPATCH_INDIRECT: {
             const auto d = payload<nvn_p_dispatch_indirect>(a, avail);
-            if (s.render_enabled && !dry) dispatch(cmd, s, 1, 1, 1, d.addr);
+            if (!dry) {
+                if (!s.render_enabled) st_dispatches_render_off++;   // (upstream #4733)
+                dispatch(cmd, s, 1, 1, 1, d.addr);
+            }
             break;
         }
         default: break;
@@ -4274,12 +4281,13 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             if (g_la_learn) g_la->end(), g_la_learn = false;
             if (dry) {
                 const bool compute = h.op == NOP_DISPATCH || h.op == NOP_DISPATCH_INDIRECT;
-                if (s.render_enabled && (compute || !s.raster_discard)) dry_mark_written(s, compute, dry_work == 0);
+                if (compute || (s.render_enabled && !s.raster_discard)) dry_mark_written(s, compute, dry_work == 0);
                 if (++dry_work % 64 == 0) par_points.push_back({p + h.size, s, ub_updates.size(), par_conds.size(), dry_work});
             } else if (!worker) {
                 ra_work++;   // (TURBO8)
                 if (rb_writers) memory_count_work();
-                if (tail && s.render_enabled) co_tail_note(s.prog.serial, h.op == NOP_DISPATCH || h.op == NOP_DISPATCH_INDIRECT);   // (TURBO7, D3)
+                const bool compute = h.op == NOP_DISPATCH || h.op == NOP_DISPATCH_INDIRECT;
+                if (tail && (s.render_enabled || compute)) co_tail_note(s.prog.serial, compute);   // (TURBO7, D3; #4733)
                 maybe_split(cmd);
             }
         }
@@ -8561,6 +8569,14 @@ void log_frame_stats() {
                  waits[gpu_wait_stats::kFence] * scale, waits[gpu_wait_stats::kTimeline] * scale,
                  waits[gpu_wait_stats::kIdle] * scale, waits[gpu_wait_stats::kQuery] * scale);
         }
+        {   // (upstream #4733: compute dispatches attempted while render enable is off)
+            static int64_t l_di_ro;
+            if (st_dispatches_render_off != l_di_ro) {
+                logf("vk: %lld compute dispatches attempted with render enable off in 120 presents (#4733)",
+                     (long long)(st_dispatches_render_off - l_di_ro));
+                l_di_ro = st_dispatches_render_off;
+            }
+        }
         draw_skip_report(120.0);
         {   // (longshot: the full barriers recorded and the ones left out as the second of two in a row, RX_VK_BARRIER_DEDUPE_OFF=1)
             static int64_t l_made, l_left;
@@ -10621,8 +10637,23 @@ void vmap_changing(uint64_t gpu, uint64_t size) {
     const int n = texture_flush_to_guest(gpu, size);
     if (log_calls && logged < 300) logf("vk: vmap changing %#llx: %d written back", (unsigned long long)gpu, n);
 }
+void texels_written_job(const nvn_tex* t);   // (upstream #2650, below enqueue)
 void write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, const uint8_t* src,
                   uint64_t row, uint64_t img) {
+    // (upstream #2650: RX_VK_TEXELS_NO_WAIT=1 default with render thread) Write texels straight into guest memory
+    // instead of calling finish() + locking replay_mu on the game thread, unless a page was ever written back or
+    // drawn by the GPU. Bookkeeping runs in order on the render thread via JOB_TEXELS_WRITTEN.
+    static const bool no_wait = [] {
+        const char* e = getenv("RX_VK_TEXELS_NO_WAIT");
+        return !(e && env_value_off(e));
+    }() && async_on();
+    const bool gpu_wrote = no_wait && t && t->gpu && (memory_writeback_ever(host->gpu_guest(t->gpu), t->L.size) ||
+                                                      texture_gpu_written_ever(t->gpu, t->L.size));
+    if (no_wait && !gpu_wrote) {
+        if (texture_read_texels(t, level, layer0, r, const_cast<uint8_t*>(src), row, img, true, false))
+            texels_written_job(t);
+        return;
+    }
     finish();   // (after the submits before it read the texture)
     std::lock_guard lk(replay_mu);
     texture_read_texels(t, level, layer0, r, const_cast<uint8_t*>(src), row, img, true);
@@ -10649,7 +10680,7 @@ void do_program_released(const nvn_prog* p) {
 // waits (RX_VK_PRESENTS_AHEAD): the game is held at that when the replay falls behind. Finalized textures and programs
 // are queued too, in order with the work that may still use them.
 enum JobKind { JOB_SUBMIT, JOB_PRESENT, JOB_TEXTURE_RELEASED, JOB_PROGRAM_RELEASED, JOB_REGISTER_TEXTURE, JOB_REGISTER_SAMPLER,
-               JOB_EVENT_SIGNAL, JOB_CO_WINDOW };
+               JOB_EVENT_SIGNAL, JOB_CO_WINDOW, JOB_TEXELS_WRITTEN };
 struct Job {
     JobKind kind;
     std::vector<uint64_t> handles;
@@ -11408,6 +11439,11 @@ void replay_thread_main() {
         case JOB_REGISTER_TEXTURE: register_texture_copy(j.id, j.tex, j.has_view ? &j.view : nullptr); break;
         case JOB_REGISTER_SAMPLER: register_sampler_copy(j.id, j.samp); break;
         case JOB_CO_WINDOW: memory_co_late_window(j.value, j.pages); break;   // (TURBO6, D2)
+        case JOB_TEXELS_WRITTEN: {   // (upstream #2650: WriteTexels bookkeeping in submit order)
+            std::lock_guard lk(replay_mu);
+            texture_texels_written(&j.tex);
+            break;
+        }
         case JOB_EVENT_SIGNAL:   // (the CPU set an event: the stopped ones may go on)
             {
                 std::lock_guard ek(ev_cpu_mu);
@@ -11837,6 +11873,12 @@ void register_sampler_queued(int id, const nvn_samp_par* p) {
     if (!p) return;
     Job j{JOB_REGISTER_SAMPLER};
     j.id = id, j.samp = *p;
+    enqueue(std::move(j));
+}
+void texels_written_job(const nvn_tex* t) {   // (upstream #2650)
+    if (!t || !async_on()) return;
+    Job j{JOB_TEXELS_WRITTEN};
+    j.tex = *t;
     enqueue(std::move(j));
 }
 uint64_t fence() { return async_on() || sync_waits_on() ? q_values.load() : pushed.load(); }
