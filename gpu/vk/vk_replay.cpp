@@ -6322,16 +6322,30 @@ bool early_recorded_wait(uint64_t whole, double* ms) {
     *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return done;
 }
+static std::atomic<uint64_t> rec_done_seen{0};
+static inline void rec_done_note(uint64_t v) {
+    uint64_t cur = rec_done_seen.load(std::memory_order_relaxed);
+    while (v > cur && !rec_done_seen.compare_exchange_weak(cur, v, std::memory_order_release, std::memory_order_relaxed)) {}
+}
 static void wait_rec_seq(uint64_t seq, uint64_t timeout_ns, int* ok) {
+    // Fast atomic path: avoid querying/entering RADV semaphore code for already-completed recordings.
+    if (rec_done_seen.load(std::memory_order_acquire) >= seq) {
+        *ok = 1;
+        wait_rec_result = VK_SUCCESS;
+        return;
+    }
     // (longshot) reached already: nothing to wait for, and nothing to flush for it. The flush below took dev.present_mu,
     // which a present holds for as long as it takes: a readback whose recording was long done waited there for the
     // presenting thread's present, 4-5 ms (the open field: a job thread at 9 % of all instants; queue_flush_for now looks
     // at pend_held first)
     uint64_t reached = 0;
-    if (vkGetSemaphoreCounterValue(dev.device, rec_timeline, &reached) == VK_SUCCESS && reached >= seq) {
-        *ok = 1;
-        wait_rec_result = VK_SUCCESS;
-        return;
+    if (vkGetSemaphoreCounterValue(dev.device, rec_timeline, &reached) == VK_SUCCESS) {
+        rec_done_note(reached);
+        if (reached >= seq) {
+            *ok = 1;
+            wait_rec_result = VK_SUCCESS;
+            return;
+        }
     }
     // (RX_VK_RECORDER_PARTS: its submit made by the recorder first, so that a batched one is in the list the flush sends; the
     // flush and the wait then need nothing more of the recorder: Settled)
@@ -6353,6 +6367,7 @@ static void wait_rec_seq(uint64_t seq, uint64_t timeout_ns, int* ok) {
         FpsWait fw(fps_gpu_wait_kind());   // (the FPS counter's Breakdown; in the game's fence wait, its kind)
         res = vkWaitSemaphores(dev.device, &wi, timeout_ns);
     }
+    if (res == VK_SUCCESS) rec_done_note(seq);
     *ok = res == VK_SUCCESS;
     wait_rec_result = res;
     const bool lost = res == VK_ERROR_DEVICE_LOST;   // (said as a lost device, not by vk_timeline_wait as a wait that timed out)

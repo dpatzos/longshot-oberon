@@ -4383,7 +4383,7 @@ uint32_t handle_of(const NvnState& s, const Stage& st, const D& d, uint32_t k) {
 /// (Fritchii d603d98bb, HandleIsStoragePointer) The handle word of texture k is where a storage buffer of the same program
 /// keeps its 8-byte address (and the handle is not computed per draw). (Lichii 282a585a) Or the translation saw the word
 /// reach the handle only as a load's address (TextureDescriptor::handle_is_pointer_word), storage buffer or not
-bool handle_is_storage_pointer(const Shader::Info& info, const Shader::TextureDescriptor& d, uint32_t k) {
+[[gnu::always_inline]] inline bool handle_is_storage_pointer(const Shader::Info& info, const Shader::TextureDescriptor& d, uint32_t k) {
     static const bool off = getenv("RX_VK_HANDLE_POINTER") && getenv("RX_VK_HANDLE_POINTER")[0] == '1';
     if (off || d.handle_program != ~0U) return false;
     if (d.handle_is_pointer_word) return true;
@@ -4758,7 +4758,7 @@ inline BufferRef fast_ro_bind(uint64_t addr, uint64_t size) {
     auto& tbl = read_span_table_tls();
     if (tbl.lookup(addr, size, stamp, b)) return b;
     ReadSpan sp{};
-    b = gpu_buffer_bind_span(addr, size, &sp);
+    b = gpu_buffer_bind_span(addr, size, &sp, stamp);
     if (sp.buffer) tbl.insert(addr, sp);
     return b;
 }
@@ -4777,7 +4777,7 @@ inline BufferRef fast_vi_bind(uint64_t addr, uint64_t size) {
     auto& tbl = read_span_table_tls();
     if (tbl.lookup(addr, size, stamp, b)) return b;
     ReadSpan sp{};
-    b = gpu_buffer_bind_span(addr, size, &sp);
+    b = gpu_buffer_bind_span(addr, size, &sp, stamp);
     if (sp.buffer) {
         tl_last_geom_span = sp;
         tbl.insert(addr, sp);
@@ -6213,13 +6213,18 @@ void build_descriptors(const NvnState& s, const Program& p) {
     DescWriter& out = dw();
     out.reset();
     out.prog = &p;
-    desc_fp().clear(), desc_fp_dummy = false;   // (Descriptor reuse: the samplers' generation is read before the first handle,
-    if (draw_overhead_lean_mode != 0 && desc_fp().capacity() < 32) desc_fp().reserve(32);
+    // (Round 5) the build's thread-local lists asked for once: each accessor is a TLS pointer read and a branch, and the
+    // build touched them at every handle (and the notes were outlined calls)
+    auto& dfp = desc_fp();
+    auto& dtex = desc_texs();
+    auto& dsamp = draw_sampled();
+    dfp.clear(), desc_fp_dummy = false;         // (Descriptor reuse: the samplers' generation is read before the first handle,
+    if (draw_overhead_lean_mode != 0 && dfp.capacity() < 32) dfp.reserve(32);
     desc_fp_on = desc_slotgen_on();             // (the row read once for the whole build: it changes in play)
     desc_samp_seen = sampler_registrations_generation();   // (so one registered during the build still forces the next rebuild)
     desc_destroy_seen = texture_destroy_generation();      // (an eviction retires views behind the slots' backs: it bumps only this)
-    desc_texs().clear(), desc_texs_fragile = false;        // (2026-11-21: what the ring is asked about at the next reuse)
-    draw_sampled().clear();
+    dtex.clear(), desc_texs_fragile = false;    // (2026-11-21: what the ring is asked about at the next reuse)
+    dsamp.clear();
     dump_written().clear();
     dump_inputs().clear();
     // (longshot) how many of each the program has: its own, the same at every build. Counted once and kept with the program
@@ -6270,7 +6275,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
     const uint64_t salign = storage_binding_align();   // (the translator's: vk_internal.h)
     const bool lean = build_lean();   // (TURBO8, BD1)
     UniformLean ul;
+    const Stage* const stages_end = p.stages.data() + p.stages.size();
     for (const Stage& st : p.stages) {
+        if (&st + 1 < stages_end) {   // (Round 5: ul.stage's first reads of the next stage, while this one's descriptors are built)
+            const char* const nxt = reinterpret_cast<const char*>(&st + 1);
+            __builtin_prefetch(nxt);
+            if constexpr (sizeof(Stage) > 0x1c0) __builtin_prefetch(nxt + 0x1c0);
+            if constexpr (sizeof(Stage) > 0x280) __builtin_prefetch(nxt + 0x280);
+        }
         const Shader::Info& info = st.info;
         const int ns = st.nvn_stage;
         if (lean) ul.stage(st);
@@ -6304,10 +6316,10 @@ void build_descriptors(const NvnState& s, const Program& p) {
             FINE_N(FC_SSBO_DESCS, d.count);
             VkWriteDescriptorSet& w = write(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, d.count);
             const size_t first = out.bufs.size();
-            if (lean && d.count == 1 && !d.is_written && !(info.native_global_bounds && d.cbuf_index != 0) &&
-                !(d.cbuf_index == 0 && d.cbuf_offset == 0xff0) && !memory_overlap_active()) {
-                // (2026-12-22, TURBO8 / BD1) a plain one, read alone: what the whole way below does for it with no switch of its own set. One that cannot be
-                // bound goes that way after all, which says so
+            static const bool ssbo_lean_env_ok = !env_on("RX_VK_SSBO_STRETCH") && !getenv("RX_VK_SSBO_WIDE") && !getenv("RX_VK_DRAW_STATS") && !env_on("RX_VK_LOG_WRITEBACK");
+            if (lean && ssbo_lean_env_ok && !stats_frame_now() && d.count == 1 && !d.is_written && !(info.native_global_bounds && d.cbuf_index != 0) &&
+                !(d.cbuf_index == 0 && d.cbuf_offset == 0xff0)) {
+                // (2026-12-22, TURBO8 / BD1; Round 2: also enabled under memory_overlap_active() so PS5 TURBO10 hits this fast path)
                 const uint32_t off = d.cbuf_offset;
                 ubo_hot_note(ns, d.cbuf_index, off);
                 const uint64_t addr = bank_word(s, st, d.cbuf_index, off) | (uint64_t)bank_word(s, st, d.cbuf_index, off + 4) << 32;
@@ -6316,7 +6328,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 const uint64_t n = std::max<uint64_t>(((size + (addr - base)) + 3) & ~3ull, 16);
                 BufferRef b{};
                 if (addr) {
-                    b = memory_co_bind(base, n, salign, false);
+                    if (n <= (2u << 20) && memory_overlap_active() && memory_overlap_room_ok())
+                        b = memory_overlap_snap_bind(base, n, salign, false);
+                    if (!b) b = memory_co_bind(base, n, salign, false);
                     if (!b) b = fast_ro_bind(base, n);
                 }
                 if (const bool plain = b || !addr; plain) {
@@ -6588,7 +6602,11 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 const size_t first = out.views.size();
                 for (uint32_t k = 0; k < d.count; k++) {
                     const uint32_t handle = handle_of(s, st, d, k);
-                    desc_fp_note(handle);   // (Descriptor reuse)
+                    if (desc_fp_on) {   // (Descriptor reuse; Round 5: desc_fp_note's, on the hoisted list)
+                        const uint32_t fslot = handle & 0xFFFFF;
+                        dfp.push_back((uint64_t)texture_slot_version((int)fslot) << 20 | fslot);
+                        desc_fp_dummy |= handle == 0;
+                    }
                     nvn_tex t;
                     nvn_view v;
                     bool has_view = false;
@@ -6618,13 +6636,19 @@ void build_descriptors(const NvnState& s, const Program& p) {
         static thread_local uint32_t tp_handle[64];
         static const bool tp_on = [] { const char* e = getenv("RX_VK_TEX_PREFETCH"); return e && *e ? !env_value_off(e) : turbo::on(); }();
         static const bool tp_all_stages = env_on("RX_VK_HANDLE_POINTER_ALL");
+        const Shader::TextureDescriptor* const tp_desc = info.texture_descriptors.data();
         const size_t tp_n = tp_on && tm && info.texture_descriptors.size() > 1 ? std::min<size_t>(info.texture_descriptors.size(), 64) : 0;
+        const bool tp_frag = tp_all_stages || st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT;
         for (size_t i = 0; i < tp_n; i++) {
-            const auto& d = info.texture_descriptors[i];
+            if (i + 2 < tp_n) {   // (Round 5: the descriptor vector's lines ahead, before this loop's loads reach them)
+                const auto* pf = tp_desc + i + 2;
+                __builtin_prefetch(pf);
+                __builtin_prefetch(reinterpret_cast<const char*>(pf) + sizeof(*pf) - 1);
+            }
+            const auto& d = tp_desc[i];
             tp_handle[i] = 0;
             if (d.count != 1) continue;
-            const uint32_t h = (tp_all_stages || st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT) && handle_is_storage_pointer(info, d, 0)
-                                   ? 0u : handle_of(s, st, d, 0);
+            const uint32_t h = tp_frag && handle_is_storage_pointer(info, d, 0) ? 0u : handle_of(s, st, d, 0);
             tp_handle[i] = h;
             const uint32_t at = tex_memo_set(h);   // (TURBO8, TG1: the entry's line alone; the texture's own only while it may be asked)
             for (uint32_t w = 0; h && w < kTexMemoWays; w++)
@@ -6692,7 +6716,12 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     continue;
                 }
                 const bool tm_try = tm && (!is_table || lean) && handle;   // (TURBO8: a table's too)
-                if (!tm_try || !lean) desc_fp_note(handle);   // (Descriptor reuse. TURBO8, TG1: from the memo's entry, or with the full way, below)
+                // (Descriptor reuse. TURBO8, TG1: from the memo's entry, or with the full way, below; Round 5: desc_fp_note's, hoisted)
+                if ((!tm_try || !lean) && desc_fp_on) {
+                    const uint32_t fslot = handle & 0xFFFFF;
+                    dfp.push_back((uint64_t)texture_slot_version((int)fslot) << 20 | fslot);
+                    desc_fp_dummy |= handle == 0;
+                }
                 uint64_t tm_reg = 0, tm_dgen = 0, tm_sgen = 0;
                 uint32_t tm_epoch = 0, tm_sframe = 0;
                 if (tm_try) {   // (TM1: a texture seen before, as the full path below would give it)
@@ -6720,9 +6749,10 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     if (use) {
                         tm->hits++;
                         Texture* htex = e->tex;
-                        if (lean && desc_fp_on) desc_fp().push_back((uint64_t)e->slot_ver << 20 | (handle & 0xFFFFF));   // (TURBO8, TG1: desc_fp_note's)
-                        desc_tex_note(handle, htex);
-                        if (tex_memo_written(*e)) draw_sampled().push_back(htex);
+                        if (lean && desc_fp_on) dfp.push_back((uint64_t)e->slot_ver << 20 | (handle & 0xFFFFF));   // (TURBO8, TG1: desc_fp_note's)
+                        if (htex) dtex.push_back(htex);   // (desc_tex_note's, Round 5: on the hoisted lists)
+                        else if (handle) desc_texs_fragile = true, desc_nothing++;
+                        if (tex_memo_written(*e)) dsamp.push_back(htex);
                         const bool depth_img = e->depth_tex && texture_ds_layouts();   // (ds_tracked)
                         if (depth_img) out.depth_samples.push_back({htex, out.imgs.size()});
                         const VkDescriptorImageInfo img{e->sampler, e->view,
@@ -6732,7 +6762,11 @@ void build_descriptors(const NvnState& s, const Program& p) {
                         continue;
                     }
                     tm->misses++;
-                    if (lean) desc_fp_note(handle);
+                    if (lean && desc_fp_on) {
+                        const uint32_t fslot = handle & 0xFFFFF;
+                        dfp.push_back((uint64_t)texture_slot_version((int)fslot) << 20 | fslot);
+                        desc_fp_dummy |= handle == 0;
+                    }
                 }
                 const uint32_t tm_ver = tm_try ? texture_slot_version((int)(handle & 0xFFFFF)) : 0;   // (before it is resolved)
                 Texture* tex = nullptr;
@@ -6768,7 +6802,8 @@ void build_descriptors(const NvnState& s, const Program& p) {
                              tex ? tex->id : 0);
                 }
                 if (prev_nothing && is_table) dreuse_mismatch(prev_nothing);   // (DREUSE1: nothing bound, and why)
-                desc_tex_note(handle, view ? tex : nullptr);   // (2026-11-21)
+                if (view && tex) dtex.push_back(tex);   // (desc_tex_note's, 2026-11-21; Round 5: on the hoisted list)
+                else if (handle) desc_texs_fragile = true, desc_nothing++;
                 if (dump_on()) dump_input('t', (uint32_t)(out.imgs.size() - 0), handle, view ? tex : nullptr);
                 if (view && tex && trace_tex_wanted(tex)) trace_tex_hit = tex;
                 if (log_img_wanted(p.key)) {
@@ -6793,7 +6828,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                (unsigned long long)p.key, k, handle, tex ? tex->id : 0, (unsigned long long)(tex ? tex->gpu : 0),
                                tex ? tex->width : 0, tex ? tex->height : 0, tex ? tex->layers : 0, tex ? (void*)tex->image : nullptr,
                                (void*)view, view ? "" : " (dummy)");
-                if (view && tex && tex->gpu_written) draw_sampled().push_back(tex);
+                if (view && tex && tex->gpu_written) dsamp.push_back(tex);
                 const bool depth_img = view && ds_tracked(tex);   // (DS1: sampled in DEPTH_STENCIL_READ_ONLY_OPTIMAL)
                 if (depth_img) out.depth_samples.push_back({const_cast<Texture*>(tex), out.imgs.size()});
                 const bool fd_was_null = !view;
@@ -6842,14 +6877,19 @@ void build_descriptors(const NvnState& s, const Program& p) {
             const VkImageViewType vt = view_type(d.type);
             for (uint32_t k = 0; k < d.count; k++) {
                 const uint32_t handle = handle_of(s, st, d, k);
-                desc_fp_note(handle);   // (Descriptor reuse)
+                if (desc_fp_on) {   // (Descriptor reuse; Round 5: desc_fp_note's, hoisted)
+                    const uint32_t fslot = handle & 0xFFFFF;
+                    dfp.push_back((uint64_t)texture_slot_version((int)fslot) << 20 | fslot);
+                    desc_fp_dummy |= handle == 0;
+                }
                 Texture* tex = nullptr;
                 uint32_t level = 0;
                 VkImageView view = handle ? texture_view_of(handle, vt, ViewUse::Storage, image_format(d.format), &tex, &level)
                                           : VK_NULL_HANDLE;
-                desc_tex_note(handle, view ? tex : nullptr);   // (2026-11-21)
+                if (view && tex) dtex.push_back(tex);   // (desc_tex_note's, 2026-11-21; Round 5: on the hoisted list)
+                else if (handle) desc_texs_fragile = true, desc_nothing++;
                 if (view && tex && d.is_written) { ParLock lk; texture_written(tex, "a storage image of a draw"); }
-                if (view && tex) draw_sampled().push_back(tex);
+                if (view && tex) dsamp.push_back(tex);
                 if (log_img_wanted(p.key)) {
                     static std::atomic<int> told{0};
                     if (told++ < 16)
@@ -12555,9 +12595,12 @@ struct ProgFastMru {
     uint64_t tex_g1 = 0;
     const Program* p = nullptr;
     uint8_t kind = 0;
-    uint8_t flags = 0;   // bit0=valid, bit2=no_ans, bit3=fast_tex_only
+    uint8_t flags = 0;   // bit0=valid, bit2=no_ans, bit3=fast_tex_only, bit4=fallback_global
     uint8_t tex_st0 = 0;
     uint8_t tex_st1 = 0;
+    // (Round 5) the general compiled-answer case is kept here too: its generation hash is checked as the table's was
+    uint8_t tex_mask = 0;
+    uint8_t buf_mask = 0;
 };
 TLS_OBJECT(prog_fast_mru_tls, ProgFastMru)
 
@@ -12798,6 +12841,51 @@ inline bool pm_check_compiled_answers(const NvnState& s, const Program& pr, cons
     return true;
 }
 
+inline bool pm_gen_match_fast(const NvnState& s, const uint64_t* pm_ug, const ProgMemoEntry& ent) {
+    if ((ent.flags & 16u) || (ent.buf_mask && !pm_ug)) {
+        return s.bind_gen == ent.tex_g0 &&
+               (ub_generation() ^ (memory_capture_view() * 0x9e3779b97f4a7c15ull)) == ent.tex_g1;
+    }
+    uint64_t h0 = 0x517cc1b727220a95ull, h1 = 0x9e3779b97f4a7c15ull;
+    for (uint32_t m = ent.tex_mask; m; m &= m - 1u) {
+        const int k = __builtin_ctz(m);
+        h0 = (h0 ^ s.tex_gen[k]) * 1099511628211ull;
+    }
+    if (ent.buf_mask) {
+        h1 = (h1 ^ ub_generation()) * 1099511628211ull;
+        h1 = (h1 ^ memory_capture_view()) * 1099511628211ull;
+        for (uint32_t m = ent.buf_mask; m; m &= m - 1u) {
+            const int k = __builtin_ctz(m);
+            h0 = (h0 ^ s.tex_gen[k] ^ s.ssbo_gen[k]) * 1099511628211ull;
+            h1 = (h1 ^ pm_ug[k]) * 1099511628211ull;
+        }
+    }
+    return h0 == ent.tex_g0 && h1 == ent.tex_g1;
+}
+
+// (Round 5) the same check for the one-entry fast MRU: a general compiled-answer program repeated skips the ~300 KB table
+inline bool pm_gen_match_fast_mru(const NvnState& s, const uint64_t* pm_ug, const ProgFastMru& mru) {
+    if ((mru.flags & 16u) || (mru.buf_mask && !pm_ug)) {
+        return s.bind_gen == mru.tex_g0 &&
+               (ub_generation() ^ (memory_capture_view() * 0x9e3779b97f4a7c15ull)) == mru.tex_g1;
+    }
+    uint64_t h0 = 0x517cc1b727220a95ull, h1 = 0x9e3779b97f4a7c15ull;
+    for (uint32_t m = mru.tex_mask; m; m &= m - 1u) {
+        const int k = __builtin_ctz(m);
+        h0 = (h0 ^ s.tex_gen[k]) * 1099511628211ull;
+    }
+    if (mru.buf_mask) {
+        h1 = (h1 ^ ub_generation()) * 1099511628211ull;
+        h1 = (h1 ^ memory_capture_view()) * 1099511628211ull;
+        for (uint32_t m = mru.buf_mask; m; m &= m - 1u) {
+            const int k = __builtin_ctz(m);
+            h0 = (h0 ^ s.tex_gen[k] ^ s.ssbo_gen[k]) * 1099511628211ull;
+            h1 = (h1 ^ pm_ug[k]) * 1099511628211ull;
+        }
+    }
+    return h0 == mru.tex_g0 && h1 == mru.tex_g1;
+}
+
 [[gnu::noinline, gnu::cold]] const Program* pm_validate_slow_cold(const NvnState& s, const uint64_t* pm_ug, uint64_t rnow,
                                                                   ProgMemoEntry& ent) {
     if (rnow == ent.reg && !(ent.flags & 8u)) {
@@ -12874,15 +12962,16 @@ inline void pm_store_entry(ProgMemoTable& pm_tbl, const NvnState& s, const uint6
         pm_slow_gen_pair_cold(s, pm_ug, ent.tex_mask, ent.buf_mask, (ent.flags & 16u) != 0, ent.tex_g0, ent.tex_g1);
     }
     pm_tbl.mru[set] = (uint8_t)dst_w;
-    if (update_mru && (ent.flags & (4u | 8u))) {
+    if (update_mru) {
         const uint64_t pv_gen = state_prog_vattr_gen(s);
         if (pv_gen) {
             ProgFastMru& mru = prog_fast_mru_tls();
             mru.pv_gen = pv_gen, mru.ct64 = ct64, mru.reg = ent.reg;
             mru.tex_g0 = ent.tex_g0, mru.tex_g1 = ent.tex_g1, mru.p = cp;
             mru.kind = (uint8_t)pkind;
-            mru.flags = (uint8_t)(1u | (ent.flags & (4u | 8u)));
+            mru.flags = (uint8_t)(1u | (ent.flags & (4u | 8u | 16u)));
             mru.tex_st0 = ent.tex_st0, mru.tex_st1 = ent.tex_st1;
+            mru.tex_mask = ent.tex_mask, mru.buf_mask = ent.buf_mask;
         }
     }
 }
@@ -12938,10 +13027,14 @@ inline void pm_store_entry(ProgMemoTable& pm_tbl, const NvnState& s, const uint6
         const uint64_t pv_gen = state_prog_vattr_gen(s);
         ProgFastMru& mru = prog_fast_mru_tls();
         if ((mru.flags & 1u) && pv_gen && mru.pv_gen == pv_gen && mru.ct64 == ct64 && mru.kind == (uint8_t)pkind) {
-            if ((mru.flags & 4u) ||
-                (rnow == mru.reg && (mru.flags & 8u) &&
-                 mru.tex_g0 == s.tex_gen[mru.tex_st0] && mru.tex_g1 == s.tex_gen[mru.tex_st1])) [[likely]] {
-                return mru.p;
+            if (mru.flags & 4u) [[likely]] return mru.p;
+            if (rnow == mru.reg) {
+                if (mru.flags & 8u) {
+                    if (mru.tex_g0 == s.tex_gen[mru.tex_st0] && mru.tex_g1 == s.tex_gen[mru.tex_st1]) [[likely]]
+                        return mru.p;
+                } else if (pm_gen_match_fast_mru(s, state_ubo_gen(s), mru)) [[likely]] {
+                    return mru.p;
+                }
             }
         }
     }
@@ -12964,6 +13057,8 @@ inline void pm_store_entry(ProgMemoTable& pm_tbl, const NvnState& s, const uint6
             else if (rnow == ent.reg && (ent.flags & 8u) &&
                      ent.tex_g0 == s.tex_gen[ent.tex_st0] && ent.tex_g1 == s.tex_gen[ent.tex_st1]) [[likely]]
                 hit_p = ent.p;
+            else if (rnow == ent.reg && !(ent.flags & 8u) && pm_gen_match_fast(s, pm_ug, ent)) [[likely]]
+                hit_p = ent.p;
             else
                 hit_p = pm_validate_slow_cold(s, pm_ug, rnow, ent);
             if (hit_p) [[likely]] {
@@ -12977,15 +13072,16 @@ inline void pm_store_entry(ProgMemoTable& pm_tbl, const NvnState& s, const uint6
                         LA_NOTE(ent.compiled->items.data(), ent.compiled->items.size() * sizeof ent.compiled->items[0]);
                     }
                 }
-                if (ent.flags & (4u | 8u)) {
+                {
                     const uint64_t pv_gen = state_prog_vattr_gen(s);
                     if (pv_gen) {
                         ProgFastMru& mru = prog_fast_mru_tls();
                         mru.pv_gen = pv_gen, mru.ct64 = ct64, mru.reg = ent.reg;
                         mru.tex_g0 = ent.tex_g0, mru.tex_g1 = ent.tex_g1, mru.p = hit_p;
                         mru.kind = (uint8_t)pkind;
-                        mru.flags = (uint8_t)(1u | (ent.flags & (4u | 8u)));
+                        mru.flags = (uint8_t)(1u | (ent.flags & (4u | 8u | 16u)));
                         mru.tex_st0 = ent.tex_st0, mru.tex_st1 = ent.tex_st1;
+                        mru.tex_mask = ent.tex_mask, mru.buf_mask = ent.buf_mask;
                     }
                 }
                 if (pm_mode == 1) [[likely]] return hit_p;

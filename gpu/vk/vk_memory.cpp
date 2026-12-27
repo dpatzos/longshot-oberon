@@ -5560,7 +5560,8 @@ void memory_census_texture(uint64_t guest, uint64_t size) {
     if (import_census::on() && import_census::ready()) import_census::mark(import_census::tex_bits, guest, size);
 }
 
-BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
+// (Round 5) stamp: gpu_bind_stamp() once a call (the caller's, for gpu_buffer_bind_span). The memo lookup and the store use it.
+static BufferRef gpu_buffer_bind_stamped(uint64_t gpu, uint64_t size, bool written, uint64_t stamp) {
     if (written ? !(g_co_all && memory_co_is_known(gpu, size)) : !g_co_quiet) memory_co_in_place(written ? kCoWrite : kCoRead, gpu);   // (TURBO7, D3; TURBO10, D5)
     if (written) texture_gpu_wrote(gpu, size);
     // (below 1 TB a GPU address is the guest address itself, and a pool holds the whole range or nothing: the host's
@@ -5575,7 +5576,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     // runs the lookup below, including a mirror sync, and remembers what it returned. a write is not remembered)
     auto remember = [&](BufferRef ref) {
         if (!written && ref.buffer != VK_NULL_HANDLE && size)
-            bind_memo()[bind_slot(guest, size)] = BindMemo{guest, size, gpu_bind_stamp(), ref};
+            bind_memo()[bind_slot(guest, size)] = BindMemo{guest, size, stamp, ref};
         return ref;
     };
     if (!written) {
@@ -5583,7 +5584,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         // (DREUSE1: the census once per range this thread remembers, not at each bind: a range to its pool's end is up to 16,384
         // blocks, walked for every draw and dispatch that binds it)
         if (m.guest != guest || m.size != size) memory_census_buffer(guest, size);   // (IC1)
-        if (bind_memo_hit(guest, size, gpu_bind_stamp(), m.guest, m.size, m.stamp, m.ref.buffer != VK_NULL_HANDLE))
+        if (bind_memo_hit(guest, size, stamp, m.guest, m.size, m.stamp, m.ref.buffer != VK_NULL_HANDLE))
             return m.ref;
     } else {
         memory_census_buffer(guest, size);
@@ -5712,6 +5713,10 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     return remember({p->mirror, off, size, p->mirror_address ? p->mirror_address + off : 0});
 }
 
+BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
+    return gpu_buffer_bind_stamped(gpu, size, written, written ? 0 : gpu_bind_stamp());
+}
+
 // ---- (2026-12-16, DREUSE1) what the draws kept between frames ask (vk_internal.h) ----
 bool memory_mirrors_on() { return mirror_on(); }
 uint64_t memory_pool_generations() {
@@ -5741,14 +5746,13 @@ void* memory_pool_holding(VkBuffer buffer, uint64_t offset, uint64_t size) {
 }
 
 // ---- (TURBO1 Phase 0b / Phase 1 / Phase 2) ReadSpan fast bind, read-only worker bind, and OVERLAP2 SnapRing ----
-BufferRef gpu_buffer_bind_span(uint64_t gpu, uint64_t size, ReadSpan* span_out) {
-    const BufferRef ref = gpu_buffer_bind(gpu, size, false);
+BufferRef gpu_buffer_bind_span(uint64_t gpu, uint64_t size, ReadSpan* span_out, uint64_t stamp) {
+    const BufferRef ref = gpu_buffer_bind_stamped(gpu, size, false, stamp);   // (Round 5: the caller's stamp, read once)
     if (span_out && ref.buffer != VK_NULL_HANDLE && gpu < (1ull << 40)) {
         const TlPool& tl = tl_pools()[(gpu >> 16) & 1023];
         if (tl.p && tl.gen == pools_gen.load(std::memory_order_relaxed) && gpu >= tl.p->lo && gpu <= tl.p->hi &&
             size <= tl.p->hi - gpu) {
             const Pool* p = tl.p;
-            const uint64_t stamp = gpu_bind_stamp();
             if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED || p->mstate == Pool::MIRROR_WANTED) {
                 *span_out = {p->lo, p->hi, stamp, p->buffer, p->address};
             } else if (p->mstate == Pool::MIRROR_ON && p->synced_epoch == mirror_epoch && !p->sparse) {
@@ -5860,16 +5864,22 @@ struct OverlapSnapRing {
         uint64_t touched_value = 0;
         bool coherent = false;
     };
+    // (Round 5: 64 bytes, one cache line a slot. The 72-byte entry spanned two lines seven times in eight, and the
+    // slot's gen/gpu check is a random look into the 8192-slot table; ref.size is the entry's size)
     struct DedupEntry {
         uint64_t gpu = 0;
         uint64_t size = 0;
         uint64_t cap_view = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        uint64_t offset = 0;
+        uint64_t address = 0;
         uint32_t gen = 0;
         uint32_t gpu_wgen = 0;
         int32_t chunk_idx = -1;
         uint8_t kind = 0;   // 1 = snapped BufferRef, 2 = static (>64 KiB, not recently CPU-written)
-        BufferRef ref{};
+        uint8_t pad[3]{};
     };
+    static_assert(sizeof(DedupEntry) == 64, "one dedup slot a cache line");
     struct VerifySample {
         uint64_t guest = 0;
         uint64_t size = 0;
@@ -6054,11 +6064,11 @@ struct OverlapSnapRing {
                 return {};
             }
             if (de.kind == 1 && de.gpu_wgen == gwgen &&
-                de.ref.buffer != VK_NULL_HANDLE && (de.ref.offset % align) == 0) {
+                de.buffer != VK_NULL_HANDLE && (de.offset % align) == 0) {
                 if (de.chunk_idx >= 0 && de.chunk_idx < (int32_t)chunks.size())
                     chunks[de.chunk_idx].touched_value = cur_value;
                 st_dedups++;
-                return de.ref;
+                return {de.buffer, de.offset, size, de.address};
             }
         }
 
@@ -6067,7 +6077,8 @@ struct OverlapSnapRing {
         // geometry buffers use the widened (~4-5s) recency check to keep static world meshes zero-copy.
         const bool always_snap = is_ubo || size <= always_bytes();
         if (!always_snap && !range_recently_cpu_written(gpu, size)) {
-            de = {gpu, size, cview, dedup_gen, 0, -1, 2, {}};
+            de = {};
+            de.gpu = gpu, de.size = size, de.cap_view = cview, de.gen = dedup_gen, de.chunk_idx = -1, de.kind = 2;
             was_static = true;
             return {};
         }
@@ -6091,7 +6102,9 @@ struct OverlapSnapRing {
         c->touched_value = cur_value;
 
         const BufferRef ref{c->buffer, off, size, c->address ? c->address + off : 0};
-        de = {gpu, size, cview, dedup_gen, gwgen, cidx, 1, ref};
+        de = {};
+        de.gpu = gpu, de.size = size, de.cap_view = cview, de.buffer = c->buffer, de.offset = off, de.address = ref.address;
+        de.gen = dedup_gen, de.gpu_wgen = gwgen, de.chunk_idx = cidx, de.kind = 1;
         st_snaps++;
         st_bytes += (int64_t)size;
 
@@ -6284,6 +6297,29 @@ void memory_co_window() {
 }
 BufferRef memory_co_bind_slow(uint64_t gpu, uint64_t size, uint64_t align, bool geometry) {
     if (!gpu || !size) return {};
+    // (CB1: a pass's blocks are bound by each of its draws: the last copies made, by the same things snap() looks its own up with)
+    // Round 4: check the 256-slot cache BEFORE host->gpu_guest() and co_pages->hit() when not learning pages, since any stored
+    // entry already passed guest validity, learned/g_co_all, co_ring, size<=2MB, and memory_overlap_room_ok() in this dedup_gen.
+    struct Last {
+        uint64_t gpu = 0, size = 0, view = 0;
+        uint32_t gen = 0, wgen = 0;
+        BufferRef ref{};
+    };
+    thread_local Last lasts[256];
+    const uint64_t req_align = std::max<uint64_t>(align, 16);
+    const size_t lslot = (size_t)(((gpu >> 6) * 0x9e3779b97f4a7c15ull ^ (size * 0x517cc1b727220a95ull)) >> 56);
+    if (co_ring && !co_pages->noting() && size <= (2u << 20)) {
+        OverlapSnapRing& ring = overlap_snap_ring();
+        const uint64_t view = cap_view_gen.load(std::memory_order_relaxed);
+        const uint32_t wgen = mem_overlap_gpu_wgen.load(std::memory_order_relaxed);
+        const Last& l = lasts[lslot];
+        if (l.gpu == gpu && l.size == size && l.gen == ring.dedup_gen && l.view == view && l.wgen == wgen && l.ref.buffer &&
+            l.ref.offset % req_align == 0) {
+            if (geometry && !g_co_geom.load(std::memory_order_relaxed)) g_co_geom.store(true, std::memory_order_relaxed);
+            co_st.snaps++;
+            return l.ref;
+        }
+    }
     const uint64_t guest = gpu < (1ull << 40) ? gpu : host->gpu_guest(gpu);
     if (!guest) return {};
     if (co_pages->noting()) co_pages->note(guest, size);
@@ -6295,19 +6331,12 @@ BufferRef memory_co_bind_slow(uint64_t gpu, uint64_t size, uint64_t align, bool 
         return {};
     }
     if (geometry) g_co_geom.store(true, std::memory_order_relaxed);
-    // (CB1: a pass's blocks are bound by each of its draws: the last copies made, by the same things snap() looks its own up with)
-    struct Last {
-        uint64_t gpu = 0, size = 0, view = 0;
-        uint32_t gen = 0, wgen = 0;
-        BufferRef ref{};
-    };
-    static Last lasts[16];
     OverlapSnapRing& ring = overlap_snap_ring();
     const uint64_t view = cap_view_gen.load(std::memory_order_relaxed);
     const uint32_t wgen = mem_overlap_gpu_wgen.load(std::memory_order_relaxed);
-    Last& l = lasts[(gpu >> 8 ^ size >> 4) & 15];
+    Last& l = lasts[lslot];
     if (l.gpu == gpu && l.size == size && l.gen == ring.dedup_gen && l.view == view && l.wgen == wgen && l.ref.buffer &&
-        l.ref.offset % std::max<uint64_t>(align, 16) == 0) {
+        l.ref.offset % req_align == 0) {
         co_st.snaps++;
         return l.ref;
     }

@@ -2538,7 +2538,7 @@ std::vector<UpSlow> up_slowest;
 std::mutex up_mu;   // (uploads may come from a parallel replay's threads)
 std::atomic<int64_t> frame_upload_ns{0};   // (this frame's time in upload(), every thread's)
 std::atomic<int64_t> all_upload_ns{0};     // (TURBO8, FL1: and since the start)
-std::atomic<int64_t> frame_astc_uploads{0}, frame_astc_bytes{0};   // (2026-12-02, UPLOAD_GPU_CAP: GPU ASTC work queued this frame)
+std::atomic<int64_t> frame_astc_uploads{0}, frame_astc_bytes{0}, frame_upload_bytes{0};   // (2026-12-02, UPLOAD_GPU_CAP + total zone cap)
 std::atomic<int64_t> st_deferred{0}, st_deferred_frame{0};
 void upload_frame_report() {
     std::lock_guard lk(up_mu);
@@ -2573,6 +2573,7 @@ bool upload(Texture& tex, const Ranges* dirty) {
     const bool ok = upload_inner(tex, dirty);
     const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     frame_upload_ns.fetch_add(ns, std::memory_order_relaxed);
+    frame_upload_bytes.fetch_add((int64_t)tex.guest_size, std::memory_order_relaxed);
     all_upload_ns.fetch_add(ns, std::memory_order_relaxed);   // (TURBO8, FL1)
     if (up_route == UP_ASTC) {
         frame_astc_uploads.fetch_add(1, std::memory_order_relaxed);
@@ -4537,8 +4538,14 @@ bool upload_defer(const Texture& tex) {
     // keep the 40 ms: at 8 the ground's streamed ones waited a frame in ordinary play and it flickered (Discord 2026-11-09)
     static const int64_t remade_ns = (int64_t)(getenv("RX_VK_REMADE_BUDGET_MS") ? atof(getenv("RX_VK_REMADE_BUDGET_MS")) : 0.0) * 1000000;
     static std::atomic<int64_t> st_remade_deferred{0};
-    if (!budget_ns || !upload_defer_ok || tex.uploaded || tex.gpu_written || in_zone_full_load()) return false;
+    static const int64_t zone_max_b = (int64_t)(getenv("RX_VK_ZONE_UPLOAD_MAX_MB") ? std::max(0, atoi(getenv("RX_VK_ZONE_UPLOAD_MAX_MB"))) : 96) << 20;
+    if (!budget_ns || !upload_defer_ok || tex.uploaded || tex.gpu_written) return false;
     if (!tex.astc && !(defer_bc && is_bc(tex.format))) return false;
+    if (in_zone_full_load()) {
+        if (!zone_max_b || frame_upload_bytes.load(std::memory_order_relaxed) < zone_max_b) return false;
+        st_deferred.fetch_add(1, std::memory_order_relaxed), st_deferred_frame.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     const int64_t used = frame_upload_ns.load(std::memory_order_relaxed);
     // (2026-12-02, UPLOAD_GPU_CAP: opt-in only, 0 = off by default. At 12/4 in 79.log it deferred 28,001 ordinary
     // streamed ASTC floor/world textures, flashing them black for 1-2 frames and thrashing destroy_bump(&kPlaceholderTag).)
@@ -6714,6 +6721,7 @@ void texture_frame(uint64_t completed) {
     frame_upload_ns.store(0, std::memory_order_relaxed);
     frame_astc_uploads.store(0, std::memory_order_relaxed);
     frame_astc_bytes.store(0, std::memory_order_relaxed);
+    frame_upload_bytes.store(0, std::memory_order_relaxed);
     if (const int64_t d = st_deferred_frame.exchange(0, std::memory_order_relaxed)) {
         // (the views and descriptor sets resolved to the placeholder this frame go stale, as when textures go: the next frame
         // looks those textures up again, and uploads them. With the ring: a bump for the placeholder alone, which only lookups that
@@ -6721,7 +6729,7 @@ void texture_frame(uint64_t completed) {
         destroy_bump(&kPlaceholderTag);
         static int told;
         if (told++ < 40 || st_deferred.load(std::memory_order_relaxed) % 2000 < d)
-            logf("vk: %lld new ASTC textures left for a later frame (this frame's uploads took their budget; %lld so far)", (long long)d,
+            logf("vk: %lld new textures left for a later frame (this frame's uploads took their budget; %lld so far)", (long long)d,
                  (long long)st_deferred.load(std::memory_order_relaxed));
     }
     completed_value = completed;
