@@ -57,6 +57,8 @@ struct Options {
                           // menu_shadow_res), 1 the game's (1600), 2 2200, 3 3072 (host/game_shadow.c: HOS_OPT_SHADOW_RES, 56).
                           // The Quality presets set it back to Auto (apply_preset)
     int realtime = 1;     // game time follows the clock (host/nn_vi.c); 0: per frame (slower frames, slower game)
+    int turbo_2x = 0;     // (PS5/PC) 2x game fast-forward: 0 Off, 1 Hold L3+R3, 2 Toggle L3+R3 (host/nn_vi.c)
+    int aim_rumble = 0;   // (Motion) rumble while gyro aiming is active: 0 Off (prevents aim shake), 1 On (host/pad_sdl.c)
     int handheld = 0;     // the game's handheld profile: ~4 fps, softer; read once, at the start (host/nn_applet.c)
     int ultrawide = 1;    // the Aspect ratio row. Saved as ultrawide=, read once, at the start (host/hos_main.c): 1 the monitor's own
                           // shape (the default), 0 the game's 16:9 (an older file's 0 on a screen narrower than 16:9 moves to 1,

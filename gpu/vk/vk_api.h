@@ -77,6 +77,10 @@ enum { HOS_OPT_TRANSITION_AUTOSAVE = 59 };
    as the right stick) read it by its number, as they read 8. The existing option callback: no new member. 59 is the
    transition autosave's and 60 stays the item wheel's.) */
 enum { HOS_OPT_MOUSE_INVERT_X = 61 };
+/* (HOS_OPT_TURBO_2X, 62: Gameplay's Turbo 2x speed: 0 Off, 1 Hold L3+R3, 2 Toggle L3+R3; read by host/nn_vi.c realtime_step) */
+enum { HOS_OPT_TURBO_2X = 62 };
+/* (HOS_OPT_AIM_RUMBLE, 63: Motion's Rumble while aiming: 0 Off (suppress rumble while gyro is active so Longshot/Bow aim stays steady), 1 On) */
+enum { HOS_OPT_AIM_RUMBLE = 63 };
 
 /* (longshot) the controls' names (host/nn_hid.c, host/pad_sdl.c, the pad_ and key_ lines of longshot_options.ini):
    the Switch's buttons in nn::hid's bit order, and a gamepad's inputs by position (the bottom face button first:

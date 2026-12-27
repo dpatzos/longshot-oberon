@@ -918,6 +918,10 @@ const char* tx_anisotropy(int v) {
     return (unsigned)v < 5 ? t[v] : t[4];
 }
 const char* tx_speed(int v) { return v ? "Real time" : "Per frame"; }
+const char* tx_turbo_2x(int v) {
+    static const char* const t[3] = {"Off", "Hold L3+R3", "Toggle L3+R3"};
+    return t[std::clamp(v, 0, 2)];
+}
 const char* tx_text_speed(int v) {
     static const char* t[] = {"Normal", "2x", "4x", "Instant"};
     if ((unsigned)v >= sizeof t / sizeof t[0]) return t[0];
@@ -1701,6 +1705,9 @@ Row rows[] = {
      "How large this menu, the FPS counter and the start-up screen are drawn.", hn_menu_size, false, true},
     {TAB_GAMEPLAY, "Game speed", &opts.realtime, 0, 1, 1, tx_speed, "How the game keeps time when it runs below 60 fps.",
      hn_speed},
+    {TAB_GAMEPLAY, "Turbo 2x speed", &opts.turbo_2x, 0, 2, 1, tx_turbo_2x,
+     "Emulator-style 2x fast-forward for the whole game. Hold or toggle L3 + R3 during play. May desync audio or cutscenes.",
+     nullptr, false, true},
     {TAB_GAMEPLAY, "Field of view", &opts.fov, 50, 150, 5, tx_fov,
      "How much of the world you see: 100% is the original view. Higher is wider, lower is closer. Changes apply at once "
      "during gameplay. Cutscenes keep their own view.", nullptr, false, true},
@@ -1770,6 +1777,9 @@ Row rows[] = {
     {TAB_MOTION, "Motion deadzone", &opts.gyro_deadzone, 0, 2, 1, tx_deadzone,
      "How slow a turn counts as none, the console's three settings: Standard is its own. High steadies a pad that jitters "
      "when held still; Low keeps the smallest movements.", nullptr, false, true},
+    {TAB_MOTION, "Rumble while aiming", &opts.aim_rumble, 0, 1, 1, tx_onoff,
+     "Keeps controller rumble active during motion aiming. Off prevents Longshot and Bow target lock-on rumble from shaking "
+     "the gyroscope.", nullptr, false, true},
     {TAB_CONTROLS, "Motion", nullptr, 0, 0, 0, nullptr,   // (longshot: opens the Motion page, the TAB_MOTION rows)
      "Motion controls: aiming with the controller's gyroscope, its sensitivity and its inverts."},
     // (longshot) the Controls page's own rows, above its grid (TAB_PAGE: no tab shows them)
@@ -4801,6 +4811,7 @@ float fps_scale(const ui::Ctx& c) {
 /// faint dashed line at the cap's frame time, red ticks over frames past twice it; the Breakdown, where the time goes
 /// stacked in the graph's columns, its legend with the values, the GPU's time and the stutters' causes (their columns get a
 /// red tick too). Dev adds the renderer's own numbers, and at the foot the version, the CPU, GPU and driver.
+extern "C" int hos_turbo_active(void);   // (host/nn_vi.c: 1 while Turbo 2x fast-forward is active)
 void draw_fps(ui::Ctx& c, bool under_banner) {
     namespace fs = fps_stats;
     int level = fs::level_of(opts.show_fps);
@@ -4812,7 +4823,10 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
     const float gw = (fs::level_of(opts.show_fps) >= fs::kBreakdown ? 280 : 208) * s;   // (the column's width from the graph on; wider with the lanes)
     // (while the menu is open: the top right under the banner, the number and the frame time only, unless the window is so much
     // wider than 16:9 that the column fits beside the menu's, in its own corner)
-    const bool beside = menu_ox >= (level >= fs::kGraph ? gw : nw + lw) + 2 * c.safe + 8 * s;
+    const bool turbo_2x = hos_turbo_active() != 0;
+    const float t2w = turbo_2x ? ui::size_of(c.f.strong, small, " 2x").x : 0.0f;
+    const ImU32 turbo_col = ui::rgba(255, 200, 60);
+    const bool beside = menu_ox >= (level >= fs::kGraph ? gw : nw + lw + t2w) + 2 * c.safe + 8 * s;
     int corner = std::clamp(opts.fps_corner, 0, 3);
     if (under_banner && !tune_mode && !beside) corner = 0, level = std::min(level, (int)fs::kFrameTime);
     const bool left = corner & 1, bottom = corner >= 2;
@@ -4875,6 +4889,8 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
                         gx += num.digit;
                     }
                     c.d->AddText(c.f.strong, small, ImVec2(x + nw + 4 * s + dx * o, top + 14 * s + dy * o), ui::rgba(0, 0, 0, 230), "FPS");
+                    if (turbo_2x)
+                        c.d->AddText(c.f.strong, small, ImVec2(x + nw + 4 * s + lw + dx * o, top + 14 * s + dy * o), ui::rgba(0, 0, 0, 230), " 2x");
                 }
         float gx = x;
         char one[2] = {0, 0};
@@ -4885,6 +4901,8 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
             gx += num.digit;
         }
         c.d->AddText(c.f.strong, small, ImVec2(x + nw + 4 * s, top + 14 * s), num_col, "FPS");
+        if (turbo_2x)
+            c.d->AddText(c.f.strong, small, ImVec2(x + nw + 4 * s + lw, top + 14 * s), turbo_col, " 2x");
     }
     float y = top + 32 * s;
     if (fps_sub[0]) tab.draw(c.d, at(sw), y, soft, fps_sub, s), y += row;
