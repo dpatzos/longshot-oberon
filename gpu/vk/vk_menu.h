@@ -32,6 +32,8 @@ struct Options {
     int resolution = 0;   // the 3D's (Render resolution): 0 Auto (the game's dynamic resolution), else a share of the output,
                           // 1..6 = 100%, 75%, 67%, 50%, 58%, 33% (upscaler_rows.h; recomp/game_patches.py)
     int res_scale = 90;   // (PS5) live 3D render scale in percent, 35..100 in 5% steps (default 90 = 0.90 FSR docked; HOS_RES_SCALE over it)
+    int drs_on = 1;       // (PS5) live Dynamic resolution toggle: 0 Off, 1 On
+    int drs_drop = 10;    // (PS5) max DRS drop below Render scale, 0..40% in 5% steps (proportional floor)
     int output_res = 0;   // the game's whole frame, docked: 0 its 2048x1152, then the sizes the screen offers (vk_menu.cpp outputs,
                           // display_modes.h), then the player's own (custom_output); saved as the size (output_res=3840x2160) and read
                           // once, at the start (host/nn_applet.c)
@@ -57,6 +59,7 @@ struct Options {
                           // menu_shadow_res), 1 the game's (1600), 2 2200, 3 3072 (host/game_shadow.c: HOS_OPT_SHADOW_RES, 56).
                           // The Quality presets set it back to Auto (apply_preset)
     int realtime = 1;     // game time follows the clock (host/nn_vi.c); 0: per frame (slower frames, slower game)
+    int turbo_2x = 0;     // (PS5/PC) 2x game fast-forward: 0 Off, 1 Hold L3+R3, 2 Toggle L3+R3 (host/nn_vi.c)
     int handheld = 0;     // the game's handheld profile: ~4 fps, softer; read once, at the start (host/nn_applet.c)
     int ultrawide = 1;    // the Aspect ratio row. Saved as ultrawide=, read once, at the start (host/hos_main.c): 1 the monitor's own
                           // shape (the default), 0 the game's 16:9 (an older file's 0 on a screen narrower than 16:9 moves to 1,

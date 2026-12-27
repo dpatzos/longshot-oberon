@@ -252,7 +252,8 @@ struct ReadSpan {
         return {buffer, off, size, address ? address + off : 0};
     }
 };
-BufferRef gpu_buffer_bind_span(uint64_t gpu, uint64_t size, ReadSpan* span_out);
+// (Round 5) stamp: gpu_bind_stamp() the caller read for this bind; the bind's memo and the span are stamped with it
+BufferRef gpu_buffer_bind_span(uint64_t gpu, uint64_t size, ReadSpan* span_out, uint64_t stamp);
 // (TURBO1 Phase 1) Lock-free / mutation-free read-only buffer bind & memory read for parallel pre-resolve workers.
 BufferRef gpu_buffer_bind_readonly(uint64_t gpu, uint64_t size);
 bool memory_read_as_submitted_readonly(uint64_t gpu, void* dst, uint64_t n);

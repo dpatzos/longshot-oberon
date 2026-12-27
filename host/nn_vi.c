@@ -524,6 +524,8 @@ static int realtime_rate(double ratio, int maximum, double *carry) {
     if (*carry < -4.0) *carry = -4.0;
     return fps;
 }
+static volatile int hos_turbo_2x_active = 0;
+int hos_turbo_active(void) { return __atomic_load_n(&hos_turbo_2x_active, __ATOMIC_RELAXED); }
 static void realtime_step(int64_t now) {
     fps_refresh();   /* (the menu's Game frame rate cap, in play: this present and the pacing after it run at it) */
     /* (Resolution 100% from the start: the fixed path skipped the dynamic block from the first frame, its fields stayed
@@ -638,8 +640,27 @@ static void realtime_step(int64_t now) {
     static int timed_step = -1;
     if (timed_step < 0) timed_step = !(getenv("HOS_FPS_STEP") && !atoi(getenv("HOS_FPS_STEP")));
     const int timed = fps_max() != 60 && timed_step && hos_step_probe;
+    /* Turbo 2x fast-forward (HOS_OPT_TURBO_2X: 0 Off, 1 Hold L3+R3, 2 Toggle L3+R3; ignored while menu is open) */
+    int turbo_mul = 1;
+    {
+        extern uint32_t hos_pad_raw(void);
+        static int turbo_on = 0, prev_chord = 0;
+        const int mode = rx_option(HOS_OPT_TURBO_2X, 0);
+        const int menu_open = rx_option(1, 0);
+        const uint32_t chord = (1u << HOS_PAD_LSTICK) | (1u << HOS_PAD_RSTICK);
+        const int chord_held = !menu_open && (hos_pad_raw() & chord) == chord;
+        if (mode == 2) {
+            if (chord_held && !prev_chord) turbo_on ^= 1;
+            if (turbo_on) turbo_mul = 2;
+        } else {
+            turbo_on = 0;
+            if (mode == 1 && chord_held) turbo_mul = 2;
+        }
+        prev_chord = chord_held;
+    }
+    __atomic_store_n(&hos_turbo_2x_active, turbo_mul == 2 ? 1 : 0, __ATOMIC_RELAXED);
     if (timed) {
-        const double secs = sum / count, shortest = 1.0 / (fps_max() > 240 ? fps_max() : 240);
+        const double secs = (sum / count) * turbo_mul, shortest = 1.0 / (fps_max() > 240 ? fps_max() : 240);
         const float f = (float)(secs > 4.0 / 60.0 ? 4.0 / 60.0 : secs < shortest ? shortest : secs);
         uint32_t bits;
         memcpy(&bits, &f, 4);
@@ -648,7 +669,7 @@ static void realtime_step(int64_t now) {
         __atomic_store_n(&hos_frame_seconds_bits, 0, __ATOMIC_RELAXED);
     }
     const int top = timed ? 60 : fps_max();
-    const double ratio = sum / count * 60.0;
+    const double ratio = (sum / count) * 60.0 * turbo_mul;
     int *slot = (int *)GP(mod + 0x2c8);
     if (*slot < 15 || (*slot > (fps_max() < 60 ? 60 : fps_max()) && *slot != slot_set)) {
         static int logged;
