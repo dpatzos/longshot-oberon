@@ -6305,7 +6305,7 @@ BufferRef memory_co_bind_slow(uint64_t gpu, uint64_t size, uint64_t align, bool 
         uint32_t gen = 0, wgen = 0;
         BufferRef ref{};
     };
-    static Last lasts[256];
+    thread_local Last lasts[256];
     const uint64_t req_align = std::max<uint64_t>(align, 16);
     const size_t lslot = (size_t)(((gpu >> 6) * 0x9e3779b97f4a7c15ull ^ (size * 0x517cc1b727220a95ull)) >> 56);
     if (co_ring && !co_pages->noting() && size <= (2u << 20)) {
