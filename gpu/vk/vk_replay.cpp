@@ -8441,14 +8441,14 @@ void log_frame_stats() {
             const double gpu_ms = (st_gpu_ns - drs_gpu0) / (double)drs_win / 1e6 + made_ms;
             const double draws_f = (d_now - drs_d0) / (double)drs_win;
             const double nfps = secs_drs > 0.001 ? (double)drs_win / secs_drs : 0.0;
-            const bool active = (drs_m == 2) || (drs_m == 1 && !framegen_slow());   // (FG120: with made frames up to 120 the game's 60 is to be held)
+            const bool active = opts.drs_on != 0 && ((drs_m == 2) || (drs_m == 1 && !framegen_slow()));   // (FG120: with made frames up to 120 the game's 60 is to be held)
             ps5_drs::Sample smp{};
             smp.gpu_ms = (float)gpu_ms;
             smp.draws = (float)draws_f;
             smp.native_fps = (float)nfps;
             smp.target_fps = turbo::drs_target_fps();
             smp.ceiling_pct = opts.res_scale;
-            smp.floor_pct = turbo::drs_floor_pct((int)dev.swap_extent.height);   // (DRS2)
+            smp.floor_pct = turbo::drs_floor_pct((int)dev.swap_extent.height, opts.res_scale, opts.drs_drop);   // (DRS2 proportional)
             smp.active = active;
             smp.apart = co_on();   // (TURBO5, DRS1)
             const ps5_drs::Result res = g_drs_ctrl.update(smp);

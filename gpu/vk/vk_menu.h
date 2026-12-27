@@ -32,6 +32,8 @@ struct Options {
     int resolution = 0;   // the 3D's (Render resolution): 0 Auto (the game's dynamic resolution), else a share of the output,
                           // 1..6 = 100%, 75%, 67%, 50%, 58%, 33% (upscaler_rows.h; recomp/game_patches.py)
     int res_scale = 90;   // (PS5) live 3D render scale in percent, 35..100 in 5% steps (default 90 = 0.90 FSR docked; HOS_RES_SCALE over it)
+    int drs_on = 1;       // (PS5) live Dynamic resolution toggle: 0 Off, 1 On
+    int drs_drop = 10;    // (PS5) max DRS drop below Render scale, 0..40% in 5% steps (proportional floor)
     int output_res = 0;   // the game's whole frame, docked: 0 its 2048x1152, then the sizes the screen offers (vk_menu.cpp outputs,
                           // display_modes.h), then the player's own (custom_output); saved as the size (output_res=3840x2160) and read
                           // once, at the start (host/nn_applet.c)

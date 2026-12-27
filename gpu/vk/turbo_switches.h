@@ -256,12 +256,24 @@ inline int drs_min_pct() {
     return v;
 }
 
-/// (2026-12-24, TURBO11 / DRS2) The floor for a picture of so many lines: 60 % of 1440 lines is 864, what 80 % of 1080 is. 75 % of 1440 is all of 1080, and a render
-/// scale of 70 % chosen there lay under the floor, so nothing moved at all: turbo10-1440p-80scaling.log, 52 fps for 20 s with the GPU at 18 ms. A floor of
-/// one's own (RX_VK_DRS_MIN) counts at any size
-inline int drs_floor_pct(int lines) {
-    static const bool own = [] { const char* e = std::getenv("RX_VK_DRS_MIN"); return e && *e; }();
-    return own || lines <= 1200 ? drs_min_pct() : lines <= 1620 ? 60 : 50;
+inline int drs_drop_pct() {
+    static const int v = [] {
+        const char* e = std::getenv("RX_VK_DRS_DROP");
+        const int raw = e && *e ? std::clamp(std::atoi(e), 0, 40) : -1;
+        return raw < 0 ? -1 : ((raw + 2) / 5) * 5;
+    }();
+    return v;
+}
+
+/// (2026-12-24, TURBO11 / DRS2) Proportional floor relative to the player's chosen Render scale (ceiling_pct - drop_pct).
+/// Explicit RX_VK_DRS_MIN still acts as a hard override; RX_VK_DRS_DROP seeds opts.drs_drop on load so the live menu slider stays authoritative.
+inline int drs_floor_pct(int lines, int ceiling_pct, int drop_pct) {
+    static const bool own_min = [] { const char* e = std::getenv("RX_VK_DRS_MIN"); return e && *e; }();
+    if (own_min) return drs_min_pct();
+    const int drop = std::clamp(((drop_pct + 2) / 5) * 5, 0, 40);
+    const int ceil_p = std::clamp(((ceiling_pct + 2) / 5) * 5, 35, 100);
+    (void)lines;
+    return std::clamp(ceil_p - drop, 35, ceil_p);
 }
 
 }   // namespace mkwvk::turbo

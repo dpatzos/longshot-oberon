@@ -817,6 +817,13 @@ const char* tx_res_scale(int v) {
     snprintf(b, sizeof b, "%.2f (%ux%u)", pct / 100.0f, w, h);
     return b;
 }
+const char* tx_drs_drop(int v) {
+    static char b[48];
+    const int drop = std::clamp(v, 0, 40);
+    const int floor_p = std::clamp(opts.res_scale - drop, 35, opts.res_scale);
+    snprintf(b, sizeof b, "-%d%% (min %d%%)", drop, floor_p);
+    return b;
+}
 /// The Render resolution: the value chosen, for the Upscaler shown (every one: each value with each Upscaler)
 const char* hn_resolution(int v, int variant) {
     const int up = variant < 0 ? std::clamp(upscaler(), 0, ur::kUpscalers - 1) : variant;
@@ -1555,6 +1562,12 @@ Row rows[] = {
     {TAB_GRAPHICS, "Render scale", &opts.res_scale, 35, 100, 5, tx_res_scale,
      "3D render scale before FSR 3.1 upscaling (1.00 = native, 0.95, 0.90, 0.85...). Changes live in real time.",
      nullptr, false, true},
+    {TAB_GRAPHICS, "Dynamic resolution", &opts.drs_on, 0, 1, 1, tx_onoff,
+     "Automatically lowers 3D render scale only when the GPU needs headroom to hold 60 fps. Never exceeds Render scale.",
+     nullptr, false, true},
+    {TAB_GRAPHICS, "DRS max drop", &opts.drs_drop, 0, 40, 5, tx_drs_drop,
+     "How far below Render scale Dynamic resolution is allowed to drop (e.g. 90% with -10% drop = 80% minimum). Changes live.",
+     nullptr, false, true},
     {TAB_GRAPHICS, "Sharpness", &opts.sharpness, 0, 100, 10, tx_percent,
      "Sharpens the picture as it goes to the window, with any filter. Too much shows halos around edges.", hn_sharpness},
     {TAB_GRAPHICS, "Reactive mask", &opts.reactive, 0, 1, 1, tx_onoff,
@@ -2187,9 +2200,13 @@ bool ps5_row_allowed(int i) {
     const int* v = r.value;
     if (r.heading) {
         if (r.tab == TAB_GRAPHICS && !strcmp(r.name, "GPU and memory")) return false;
+        if (r.tab == TAB_GRAPHICS && !strcmp(r.name, "HDR (not supported under PS5 Vulkan)")) return false;
         if (r.tab == TAB_DEBUG && !strcmp(r.name, "Developer")) return false;
         return true;
     }
+    if (v == &opts.drs_drop && opts.drs_on == 0) return false;
+    if (v == &opts.hdr || v == &opts.hdr_white || v == &opts.hdr_peak || v == &opts.hdr_contrast || v == &opts.hdr_tonemap)
+        return false;
     if (v == &opts.preset || v == &opts.ultrawide || v == &opts.handheld ||
         v == &opts.dlss_model || v == &opts.resolution ||
         v == &opts.pace ||
@@ -2218,7 +2235,7 @@ bool row_shown(int i) {
 #ifdef __PROSPERO__
     if (!ps5_row_allowed(i)) return false;
 #else
-    if (rows[i].value == &opts.res_scale) return false;
+    if (rows[i].value == &opts.res_scale || rows[i].value == &opts.drs_on || rows[i].value == &opts.drs_drop) return false;
 #endif
     const int* v = rows[i].value;
     return ((rows[i].cheat < 0 && v != &opts.damage_taken) || cheats_on()) && (v != &opts.reflex || reflex_available()) &&
@@ -2261,9 +2278,9 @@ constexpr int64_t kMarqueeStep = 150000000LL, kMarqueeRest = 1200000000LL;   // 
 int hover_tab = -1;
 int drag_row = -1;
 bool mouse_read = false;   // (the menu has read the mouse since it opened)
-bool is_slider(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
+bool is_slider(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.drs_drop || r.value == &opts.sharpness || r.value == &opts.mouse_sens || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
 /// (a scale: the arrows and a click stop at its ends; Rumble strength would go from Off to its strongest)
-bool stops_at_ends(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.ultrawide || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
+bool stops_at_ends(const Row& r) { return r.value == &opts.res_scale || r.value == &opts.drs_drop || r.value == &opts.ultrawide || r.value == &opts.mouse_sens || r.value == &opts.rumble || r.value == &opts.gyro_sens_x || r.value == &opts.gyro_sens_y || r.value == &opts.volume || r.value == &opts.camera_speed || r.value == &opts.fov; }
 /// (the ini's Rumble strength on the menu's steps: 0 to 150, the nearest 25)
 int rumble_step(int v) { return (std::min(std::max(v, 0), 150) + 12) / 25 * 25; }
 // (longshot) A run's environment over a saved row (RX_VK_PACE=1, HOS_OUTPUT_RES=...): for that run only. save() writes the
@@ -3051,9 +3068,9 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     if (r.value == &opts.dlss) v = ur::step_engine(upscaler(), dir, upscalers_available());
 #endif
     if (r.value == &opts.reactive) env_release(&opts.reactive);
-    if (r.value == &opts.res_scale) {
-        env_release(&opts.res_scale);
-        ps5_drs::note_menu_edit();   // (TURBO1 Phase 3) re-sync DRS ceiling when user changes Render scale
+    if (r.value == &opts.res_scale || r.value == &opts.drs_on || r.value == &opts.drs_drop) {
+        env_release(r.value);
+        ps5_drs::note_menu_edit();   // (TURBO1 Phase 3) re-sync DRS ceiling/floor when user changes Render scale or DRS
     }
 #ifdef __PROSPERO__
     // (2026-12-07, PS5_MENU_SAFE) Frame generation on 60 Hz PS5 only toggles Off (0) <-> 2x (2), never >2x or Auto.
@@ -5476,9 +5493,15 @@ void menu_init() {
     if (opts.preset == kAutoPreset) opts.preset = 0;
     if (env_on("RX_VK_FSR_FG") && opts.framegen > 0 && !getenv("RX_VK_DLSS")) opts.dlss = ur::FSR3;
     opts.res_scale = ((std::clamp(opts.res_scale, 35, 100) + 2) / 5) * 5;
+    opts.drs_on = opts.drs_on ? 1 : 0;
+    opts.drs_drop = ((std::clamp(opts.drs_drop, 0, 40) + 2) / 5) * 5;
     if (const char* e = getenv("HOS_RES_SCALE"); e && *e) {
         const int pct = ((std::clamp((int)(atof(e) * 100.0 + 0.5), 35, 100) + 2) / 5) * 5;
         env_override(&opts.res_scale, pct);
+    }
+    if (const char* e = getenv("RX_VK_DRS_DROP"); e && *e) {
+        const int dp = ((std::clamp(atoi(e), 0, 40) + 2) / 5) * 5;
+        env_override(&opts.drs_drop, dp);
     }
     if (const char* e = getenv("RX_VK_FRAMEGEN"); e && *e && atoi(e) == 0) env_override(&opts.framegen, 0);
     if (const char* e = getenv("RX_VK_FRAMEGEN_MULT")) env_override(&opts.framegen, std::min(std::max(atoi(e), 1), 2));
