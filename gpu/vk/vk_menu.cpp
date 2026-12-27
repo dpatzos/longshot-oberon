@@ -1790,6 +1790,9 @@ Row rows[] = {
     {TAB_MOTION, "Motion deadzone", &opts.gyro_deadzone, 0, 2, 1, tx_deadzone,
      "How slow a turn counts as none, the console's three settings: Standard is its own. High steadies a pad that jitters "
      "when held still; Low keeps the smallest movements.", nullptr, false, true},
+    {TAB_MOTION, "Rumble while aiming", &opts.aim_rumble, 0, 1, 1, tx_onoff,
+     "Keeps controller rumble active during motion aiming. Off prevents Longshot and Bow target lock-on rumble from shaking "
+     "the gyroscope.", nullptr, false, true},
     {TAB_CONTROLS, "Motion", nullptr, 0, 0, 0, nullptr,   // (longshot: opens the Motion page, the TAB_MOTION rows)
      "Motion controls: aiming with the controller's gyroscope, its sensitivity and its inverts."},
     // (longshot) the Controls page's own rows, above its grid (TAB_PAGE: no tab shows them)
