@@ -68,6 +68,7 @@ size_t zstd_decompress_kept(void* dst, size_t cap, const void* src, size_t n) {
 #include "fallback_size_policy.h"
 #include "vk_paths.h"
 #include "spirv_lean.h"   // (TURBO11)
+#include "turbo_switches.h"   // (PS5 fix: overlap2_mode in spirv_lean_passes)
 #include "vk_internal.h"
 #include "vk_progcache.h"
 #include "prepare_workers.h"
@@ -614,6 +615,13 @@ uint32_t spirv_lean_passes() {
         n = e ? n & ~spirv_lean::kPointers : 0;   // (made for the console: its page table's windows, its driver)
 #endif
         if (env_on("RX_VK_NO_FOLLOW")) n &= ~spirv_lean::kPointers;   // (no page table)
+        // (PS5 fix, 2026-12-28) kPointers (GM1) rewires a pointer load to the guest page table alone, whose entries name
+        // live imported pages (vk_memory.cpp memory_guest_pages). The function it replaces checks the stage's bound storage
+        // buffers first, and under RX_VK_OVERLAP2 some of those are snapshot copies of pages the game rewrites while the
+        // GPU still reads them (mode 4: learned pages CO1 binds as copies; modes 1-3: UBOs and small buffers). The page
+        // table has no snapshot layer, so GM1 reads those pages mid-rewrite. Mask kPointers when overlap2 is enabled
+        // unless RX_VK_SPV_LEAN is explicitly set.
+        if (turbo::overlap2_mode() != 0 && !(e && *e)) n &= ~spirv_lean::kPointers;
         return n;
     }();
     return passes;

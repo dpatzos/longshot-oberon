@@ -6319,7 +6319,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
             static const bool ssbo_lean_env_ok = !env_on("RX_VK_SSBO_STRETCH") && !getenv("RX_VK_SSBO_WIDE") && !getenv("RX_VK_DRAW_STATS") && !env_on("RX_VK_LOG_WRITEBACK");
             if (lean && ssbo_lean_env_ok && !stats_frame_now() && d.count == 1 && !d.is_written && !(info.native_global_bounds && d.cbuf_index != 0) &&
                 !(d.cbuf_index == 0 && d.cbuf_offset == 0xff0)) {
-                // (2026-12-22, TURBO8 / BD1; Round 2: also enabled under memory_overlap_active() so PS5 TURBO10 hits this fast path)
+                // (2026-12-22, TURBO8 / BD1; Round 2: also enabled under memory_overlap_active(). NB: with RX_VK_OVERLAP2=4
+                // (console order), memory_overlap_active() is false (vk_replay.cpp:11999, overlap2_snapshots() is modes 1-3 only),
+                // so the snap path below never fires there; the win under mode 4 is the !memory_overlap_active() gate removal alone)
                 const uint32_t off = d.cbuf_offset;
                 ubo_hot_note(ns, d.cbuf_index, off);
                 const uint64_t addr = bank_word(s, st, d.cbuf_index, off) | (uint64_t)bank_word(s, st, d.cbuf_index, off + 4) << 32;
