@@ -228,6 +228,8 @@ int guest_cpu_write(uint64_t gpu, const void* src, uint64_t n);
 void guest_cpu_wrote(uint64_t gpu, uint64_t n);
 void memory_table_begin();                         // (longshot: a recording's page table changes held back for its upload commands)
 bool memory_table_flush();
+// (PS5, GM1 with OVERLAP2=4) RX_VK_GM1_SHADOW_MB (64 default; 0: off, vk_progcache masks kPointers as pr-5 did)
+bool guest_pages_shadow_on();
 uint64_t memory_guest_pages();                        // (longshot: the device address of guest memory's page table, 0: none)
 void page_table_census_log(const char* when);         // (longshot: the guest pools outside the page table's windows, page_table_census.h)
 void memory_sync();                                   // (at each submit: pools the game made or let go)

@@ -659,6 +659,10 @@ void guest_pages_set(uint64_t lo, uint64_t hi, uint64_t address) {
         for (uint64_t i = 0; i < count; i++) guest_pages[first + i] = at ? at + (i << 12) : guest_pages_none;
     }
 }
+static bool gm1_shadow_make();
+static void gm1_shadow_reconcile();
+static void gm1_shadow_drain_direct();
+static bool gm1_shadow_flush_pending();
 void memory_table_begin() {
     if (!table_pending.empty()) {   // (left by a recording that never ended: written now)
         table_defer = false;
@@ -666,14 +670,18 @@ void memory_table_begin() {
             for (uint64_t i = 0; i < r.count; i++) guest_pages[r.first + i] = r.address ? r.address + (i << 12) : guest_pages_none;
         table_pending.clear();
     }
+    gm1_shadow_drain_direct();
     if (guest_pages_none_at) std::memset(guest_pages_none_at, 0, 0x1000);
+    // (PS5, GM1 with OVERLAP2=4) Reconcile CO1 learned-page snapshot slots before table_defer arms, so entry flips land immediately.
+    gm1_shadow_reconcile();
     table_defer = guest_pages != nullptr;
 }
 // (at the end of the recording's uploads: the changes, the last one for each page, as transfers into the table; the
 // upload command buffer's barriers order them after the work submitted before and before this submission's)
 bool memory_table_flush() {
     table_defer = false;
-    if (table_pending.empty()) return false;
+    const bool shadow_used = gm1_shadow_flush_pending();
+    if (table_pending.empty()) return shadow_used;
     // (longshot #1594, 5a28fbb8) the pending ranges streamed straight into the updates: before, each range was expanded into
     // (page, value) pairs, stable-sorted and the overwritten pages dropped (8 MiB of scratch for an overlapping update of
     // 150,000 pages, 7.7 ms; now 64 KiB and 0.03 ms). Overlaps and out-of-order writes go by a sweep of the ranges' starts that
@@ -771,14 +779,20 @@ uint64_t memory_guest_pages() {
     da.buffer = b;
     guest_pages_address = vkGetBufferDeviceAddress(dev.device, &da);
     guest_pages_buffer = b;
-    std::lock_guard pk(pools_mu);
-    guest_pages_none = (guest_pages_address + kPageTableEntries * 8 + 8 + 0xfff) & ~0xfffull;
-    std::fill_n((uint64_t*)mapped, kPageTableEntries, guest_pages_none);
-    ((uint64_t*)mapped)[kPageTableEntries] = guest_pages_none + 0x1000;
-    guest_pages_none_at = (uint8_t*)mapped + (guest_pages_none - guest_pages_address);
-    guest_pages = (uint64_t*)mapped;
-    for (auto& kv : imported) guest_pages_set(kv.second.lo, kv.second.hi, kv.second.address);
-    logf("vk: page table of guest memory at %#llx (%zu pools)", (unsigned long long)guest_pages_address, imported.size());
+    size_t pool_count = 0;
+    {
+        std::lock_guard pk(pools_mu);
+        guest_pages_none = (guest_pages_address + kPageTableEntries * 8 + 8 + 0xfff) & ~0xfffull;
+        std::fill_n((uint64_t*)mapped, kPageTableEntries, guest_pages_none);
+        ((uint64_t*)mapped)[kPageTableEntries] = guest_pages_none + 0x1000;
+        guest_pages_none_at = (uint8_t*)mapped + (guest_pages_none - guest_pages_address);
+        guest_pages = (uint64_t*)mapped;
+        for (auto& kv : imported) guest_pages_set(kv.second.lo, kv.second.hi, kv.second.address);
+        pool_count = imported.size();
+    }
+    if (turbo::overlap2_mode() == 4 && guest_pages_shadow_on() && !gm1_shadow_make())
+        logf("vk: no snapshot bank for CO1 learned pages: their table entries stay live (RX_VK_GM1_SHADOW_MB)");
+    logf("vk: page table of guest memory at %#llx (%zu pools)", (unsigned long long)guest_pages_address, pool_count);
     return guest_pages_address;
 }
 
@@ -6207,6 +6221,162 @@ void co_watch_update() {
 void memory_co_start() {
     co_pages = std::make_unique<console_order::WindowPages>();
     co_watch_update();
+}
+// ---- (PS5, 2026-12-28; GM1 with OVERLAP2=4) Snapshot bank behind the guest page table for CO1 learned pages ----
+// kPointers (spirv_lean GM1) reads pointer loads from the page table alone, bypassing bound storage-buffer snapshot copies.
+// Learned pages (every page copy-bound and rewritten mid-frame) are redirected to 4 KB slots in this host-visible bank.
+// First content is written directly + flushed before flipping the page-table entry; updates are emitted as queue-ordered
+// vkCmdUpdateBuffer in the recording's upload commands so in-flight GPU work keeps reading prior bytes. Forgotten slots
+// wait 8 frames before reuse so no in-flight GPU read sees overwritten bytes. RX_VK_GM1_SHADOW_MB (64 default; 0: off).
+namespace {
+struct Gm1Shadow {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation alloc = nullptr;
+    uint64_t address = 0;
+    uint8_t* mapped = nullptr;
+    uint32_t slots = 0, next_slot = 0;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint64_t>> slot;   // page -> (slot, live entry)
+    std::unordered_map<uint32_t, uint32_t> gen;                         // page -> memory_generation() queued from
+    std::deque<std::pair<uint64_t, uint32_t>> freed;                    // (retired co_pages frame, slot)
+    int64_t refreshes = 0, adopts = 0;
+    std::mutex mu;
+};
+Gm1Shadow g_gm1;
+thread_local std::vector<std::pair<uint64_t, uint64_t>> gm1_pending;    // (bank offset, stage offset)
+thread_local std::vector<uint8_t> gm1_stage;
+bool gm1_shadow_entry_of(uint64_t guest, uint64_t* idx) {
+    for (const PageWindow& w : kPageWindows)
+        if (guest >= w.base && guest < w.base + w.bytes) {
+            *idx = w.first + ((guest - w.base) >> 12);
+            return true;
+        }
+    return false;
+}
+}   // namespace
+bool guest_pages_shadow_on() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_GM1_SHADOW_MB");
+        return !(e && *e && atoi(e) <= 0);
+    }();
+    return on;
+}
+static bool gm1_shadow_make() {
+    const char* e = getenv("RX_VK_GM1_SHADOW_MB");
+    const uint32_t mb = e && *e ? (uint32_t)std::clamp(atoi(e), 1, 64) : 64u;
+    const size_t pages = std::min<size_t>(console_order::WindowPages::kMostLearned, (size_t)mb << 8);
+    void* map = nullptr;
+    if (!create_buffer((VkDeviceSize)pages << 12,
+                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       true, g_gm1.buffer, g_gm1.alloc, &map, true) || !map)
+        return false;
+    g_gm1.mapped = (uint8_t*)map, g_gm1.slots = (uint32_t)pages;
+    VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, g_gm1.buffer};
+    g_gm1.address = vkGetBufferDeviceAddress(dev.device, &da);
+    if (!g_gm1.address) {
+        destroy_buffer(g_gm1.buffer, g_gm1.alloc);
+        g_gm1.buffer = VK_NULL_HANDLE, g_gm1.alloc = nullptr, g_gm1.mapped = nullptr, g_gm1.slots = 0;
+        return false;
+    }
+    logf("vk: GM1 shadow bank ready: %u slots (%u MB) at %#llx (RX_VK_GM1_SHADOW_MB)",
+         g_gm1.slots, mb, (unsigned long long)g_gm1.address);
+    return true;
+}
+static void gm1_shadow_drain_direct() {
+    if (gm1_pending.empty()) return;
+    if (g_gm1.mapped) {
+        uint64_t lo = UINT64_MAX, hi = 0;
+        for (const auto& u : gm1_pending) {
+            std::memcpy(g_gm1.mapped + u.first, gm1_stage.data() + u.second, 4096);
+            lo = std::min(lo, u.first), hi = std::max(hi, u.first + 4096);
+        }
+        if (hi > lo) flush_mapped_range(g_gm1.alloc, lo, hi - lo);
+    }
+    gm1_pending.clear(), gm1_stage.clear();
+}
+static bool gm1_shadow_flush_pending() {
+    if (gm1_pending.empty()) return false;
+    VkCommandBuffer cmd = upload_command_buffer();
+    for (const auto& u : gm1_pending)
+        vkCmdUpdateBuffer(cmd, g_gm1.buffer, u.first, 4096, gm1_stage.data() + u.second);
+    gm1_pending.clear(), gm1_stage.clear();
+    return true;
+}
+static void gm1_shadow_reconcile() {
+    if (!guest_pages || !guest_pages_shadow_on() || !g_gm1.buffer || !co_pages) return;
+    std::lock_guard lk(g_gm1.mu);
+    const uint64_t cur_frame = co_pages->frame();
+    // Return forgotten pages (or unmapped pools) to their live entries; delay slot reuse 8 frames for in-flight GPU reads.
+    for (auto it = g_gm1.slot.begin(); it != g_gm1.slot.end();) {
+        if (co_pages->hit((uint64_t)it->first << 12, 1)) { ++it; continue; }
+        guest_pages_set((uint64_t)it->first << 12, ((uint64_t)it->first + 1) << 12, it->second.second);
+        g_gm1.gen.erase(it->first);
+        g_gm1.freed.push_back({cur_frame, it->second.first});
+        it = g_gm1.slot.erase(it);
+    }
+    const uint32_t gen_now_v = memory_generation();
+    co_pages->each_learned([&](uint32_t p) {
+        const uint64_t guest = (uint64_t)p << 12;
+        uint64_t idx = 0;
+        if (!gm1_shadow_entry_of(guest, &idx)) return;
+        const uint64_t entry = guest_pages[idx];
+        auto s = g_gm1.slot.find(p);
+        if (s != g_gm1.slot.end()) {
+            const uint32_t slotno = s->second.first;
+            const uint64_t slot_addr = g_gm1.address + (uint64_t)slotno * 4096;
+            bool refresh = false;
+            if (entry != slot_addr) {
+                if (!entry || entry == guest_pages_none) {   // pool unmapped: drop slot
+                    g_gm1.gen.erase(p);
+                    g_gm1.freed.push_back({cur_frame, slotno});
+                    g_gm1.slot.erase(s);
+                    return;
+                }
+                s->second.second = entry;
+                refresh = true;
+            } else {
+                refresh = memory_written_since(guest, 4096, g_gm1.gen[p]);
+            }
+            if (!refresh) return;
+            const uint64_t stage_at = gm1_stage.size();
+            gm1_stage.resize(stage_at + 4096);
+            if (!memory_read_as_submitted(guest, gm1_stage.data() + stage_at, 4096) &&
+                !host->gpu_read(guest, gm1_stage.data() + stage_at, 4096)) {
+                gm1_stage.resize(stage_at);
+                return;
+            }
+            gm1_pending.push_back({(uint64_t)slotno * 4096, stage_at});
+            g_gm1.gen[p] = gen_now_v;
+            const int64_t r = ++g_gm1.refreshes;
+            if (r == 1 || r % 10000 == 0)
+                logf("vk: GM1 shadow bank: %zu learned slots active, %lld refreshes queued",
+                     g_gm1.slot.size(), (long long)r);
+            return;
+        }
+        if (!entry || entry == guest_pages_none) return;   // never snapshot an unmapped page
+        uint32_t slotno;
+        if (!g_gm1.freed.empty() && cur_frame >= g_gm1.freed.front().first + 8) {
+            slotno = g_gm1.freed.front().second;
+            g_gm1.freed.pop_front();
+        } else if (g_gm1.next_slot < g_gm1.slots) {
+            slotno = g_gm1.next_slot++;
+        } else {
+            return;   // bank full: stay live
+        }
+        uint8_t* dst = g_gm1.mapped + (size_t)slotno * 4096;
+        if (!memory_read_as_submitted(guest, dst, 4096) && !host->gpu_read(guest, dst, 4096)) {
+            g_gm1.freed.push_back({cur_frame, slotno});
+            return;
+        }
+        flush_mapped_range(g_gm1.alloc, (VkDeviceSize)slotno * 4096, 4096);
+        g_gm1.slot[p] = {slotno, entry};
+        g_gm1.gen[p] = gen_now_v;
+        guest_pages_set(guest, guest + 4096, g_gm1.address + (uint64_t)slotno * 4096);
+        const int64_t a = ++g_gm1.adopts;
+        if (a == 1 || a == 16 || a == 64 || a == 256 || a == 1024)
+            logf("vk: GM1 shadow bank: %zu learned pages shadowed (%lld adopted so far)",
+                 g_gm1.slot.size(), (long long)a);
+    });
 }
 void memory_co_all(bool on) { g_co_all = on && co_pages && turbo::co_2d(); }
 void memory_co_frame_end(uint64_t value) {
