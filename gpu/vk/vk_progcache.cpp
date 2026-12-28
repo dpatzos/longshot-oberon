@@ -615,13 +615,15 @@ uint32_t spirv_lean_passes() {
         n = e ? n & ~spirv_lean::kPointers : 0;   // (made for the console: its page table's windows, its driver)
 #endif
         if (env_on("RX_VK_NO_FOLLOW")) n &= ~spirv_lean::kPointers;   // (no page table)
-        // (PS5 fix, 2026-12-28) kPointers (GM1) rewires a pointer load to the guest page table alone, whose entries name
-        // live imported pages (vk_memory.cpp memory_guest_pages). The function it replaces checks the stage's bound storage
-        // buffers first, and under RX_VK_OVERLAP2 some of those are snapshot copies of pages the game rewrites while the
-        // GPU still reads them (mode 4: learned pages CO1 binds as copies; modes 1-3: UBOs and small buffers). The page
-        // table has no snapshot layer, so GM1 reads those pages mid-rewrite. Mask kPointers when overlap2 is enabled
-        // unless RX_VK_SPV_LEAN is explicitly set.
-        if (turbo::overlap2_mode() != 0 && !(e && *e)) n &= ~spirv_lean::kPointers;
+        // (PS5, 2026-12-28; v2 with the GM1 shadow bank) kPointers (GM1) reads a pointer load from the page table alone;
+        // the function it replaced checked the stage's bound storage buffers first, and a bind of a page the game
+        // rewrites mid-frame is a snapshot copy (CO1: the learned pages — every page copy-bound and rewritten).
+        // With RX_VK_OVERLAP2=4 vk_memory.cpp serves those pages from a snapshot bank behind the table's entries
+        // (memory_table_begin: gm1_shadow_reconcile), keeping GM1 tear-free at full speed. Modes 1-3 snapshot every
+        // UBO and small buffer (beyond the bank's scope), and RX_VK_GM1_SHADOW_MB=0 disables the bank: those mask
+        // kPointers as before. An explicit RX_VK_SPV_LEAN keeps what it asks for.
+        const bool gm1_safe = turbo::overlap2_mode() == 4 && guest_pages_shadow_on();
+        if (turbo::overlap2_mode() != 0 && !gm1_safe && !(e && *e)) n &= ~spirv_lean::kPointers;
         return n;
     }();
     return passes;
